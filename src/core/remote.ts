@@ -1,0 +1,210 @@
+// SSH/SFTP access to the server. Hashes are computed ON the server with sha256sum
+// (one small command per file, one command for a whole-tree scan), so nothing is
+// downloaded just to compare. Accounts without a shell fall back to download+hash.
+import * as fs from 'fs';
+import * as path from 'path';
+import { Client, SFTPWrapper, ConnectConfig } from 'ssh2';
+import { SftpConfig } from './config';
+import { sha256 } from './state';
+
+export interface Credentials {
+  password?: string;
+  passphrase?: string;
+}
+
+export function shQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+const HASH_FN = `H(){ if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; }`;
+const HEX64 = /^[0-9a-f]{64}$/;
+
+export class RemoteClient {
+  private client?: Client;
+  private connecting?: Promise<Client>;
+  private sftpP?: Promise<SFTPWrapper>;
+  /** undefined = not tried yet */
+  private canExec?: boolean;
+
+  constructor(private cfg: SftpConfig, private getCreds: () => Promise<Credentials>, private log: (m: string) => void = () => {}) {}
+
+  get connected() { return !!this.client; }
+
+  async connect(): Promise<Client> {
+    if (this.client) return this.client;
+    if (this.connecting) return this.connecting;
+    this.connecting = (async () => {
+      const creds = await this.getCreds();
+      const opts: ConnectConfig = {
+        host: this.cfg.host,
+        port: this.cfg.port,
+        username: this.cfg.username,
+        readyTimeout: this.cfg.connectTimeout,
+        keepaliveInterval: 15000,
+      };
+      if (this.cfg.privateKeyPath) {
+        opts.privateKey = fs.readFileSync(this.cfg.privateKeyPath);
+        const pp = typeof this.cfg.passphrase === 'string' ? this.cfg.passphrase : creds.passphrase;
+        if (pp) opts.passphrase = pp;
+      }
+      if (this.cfg.agent) opts.agent = this.cfg.agent.startsWith('$') ? process.env[this.cfg.agent.slice(1)] : this.cfg.agent;
+      const pw = this.cfg.password ?? creds.password;
+      if (pw) opts.password = pw;
+
+      const c = new Client();
+      await new Promise<void>((resolve, reject) => {
+        c.once('ready', () => resolve());
+        c.once('error', reject);
+        c.connect(opts);
+      });
+      c.on('error', (e) => { this.log(`SSH error: ${e.message}`); this.reset(); });
+      c.on('close', () => this.reset());
+      this.client = c;
+      this.log(`Connected to ${this.cfg.username}@${this.cfg.host}:${this.cfg.port}`);
+      return c;
+    })();
+    try { return await this.connecting; } finally { this.connecting = undefined; }
+  }
+
+  private reset() {
+    this.client = undefined;
+    this.sftpP = undefined;
+  }
+
+  close() {
+    this.client?.end();
+    this.reset();
+  }
+
+  private async sftp(): Promise<SFTPWrapper> {
+    if (!this.sftpP) {
+      const c = await this.connect();
+      this.sftpP = new Promise((res, rej) => c.sftp((e, s) => (e ? rej(e) : res(s))));
+      this.sftpP.catch(() => (this.sftpP = undefined));
+    }
+    return this.sftpP;
+  }
+
+  /** Run a shell command; returns undefined if this account can't exec. */
+  async exec(cmd: string): Promise<{ code: number; stdout: string; stderr: string } | undefined> {
+    if (this.canExec === false) return undefined;
+    const c = await this.connect();
+    try {
+      const r = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
+        c.exec(cmd, (err, stream) => {
+          if (err) return reject(err);
+          let out = '', errOut = '';
+          stream.on('data', (d: Buffer) => (out += d.toString('utf8')));
+          stream.stderr.on('data', (d: Buffer) => (errOut += d.toString('utf8')));
+          stream.on('close', (code: number) => resolve({ code: code ?? 0, stdout: out, stderr: errOut }));
+        });
+      });
+      return r;
+    } catch (e: any) {
+      if (this.canExec === undefined) {
+        this.log(`Shell commands not available (${e.message}); falling back to download+hash.`);
+        this.canExec = false;
+        return undefined;
+      }
+      throw e;
+    }
+  }
+
+  /** sha256 of a remote file, or null if it doesn't exist. */
+  async hashFile(remotePath: string, ignoreLineEndings: boolean): Promise<string | null> {
+    const filter = ignoreLineEndings ? `tr -d '\\r' < "$f" | H` : `H < "$f"`;
+    const cmd = `${HASH_FN}; f=${shQuote(remotePath)}; if [ -f "$f" ]; then ${filter} | cut -c1-64; else echo __MISSING__; fi`;
+    const r = await this.exec(cmd);
+    if (r) {
+      const out = r.stdout.trim();
+      if (out === '__MISSING__') return null;
+      if (HEX64.test(out)) { this.canExec = true; return out; }
+      this.log(`Unexpected hash output for ${remotePath}: ${JSON.stringify(out)} ${r.stderr.trim()}; using download fallback.`);
+    }
+    const buf = await this.readFile(remotePath);
+    return buf === null ? null : sha256(buf, ignoreLineEndings);
+  }
+
+  /** Hash every file under remoteRoot. Keys are paths relative to remoteRoot with '/'. */
+  async hashTree(remoteRoot: string, prune: string[], ignoreLineEndings: boolean): Promise<Map<string, string>> {
+    const pruneExpr = prune.length ? `\\( ${prune.map((p) => `-name ${shQuote(p)}`).join(' -o ')} \\) -prune -o` : '';
+    const fast = `find . ${pruneExpr} -type f -exec sha256sum {} +`;
+    const loopFilter = ignoreLineEndings ? `tr -d '\\r' < "$f" | H` : `H < "$f"`;
+    const slow = `find . ${pruneExpr} -type f -print | while IFS= read -r f; do printf '%s  %s\\n' "$(${loopFilter} | cut -c1-64)" "$f"; done`;
+    const body = ignoreLineEndings ? slow : `if command -v sha256sum >/dev/null 2>&1; then ${fast}; else ${slow}; fi`;
+    const cmd = `${HASH_FN}; cd ${shQuote(remoteRoot)} 2>/dev/null || exit 0; ${body}`;
+    const r = await this.exec(cmd);
+    if (r) {
+      const map = new Map<string, string>();
+      for (const line of r.stdout.split('\n')) {
+        const m = /^([0-9a-f]{64}) [ *]\.\/(.+)$/.exec(line);
+        if (m) map.set(m[2], m[1]);
+      }
+      if (map.size || r.code === 0) { this.canExec = true; return map; }
+    }
+    return this.hashTreeBySftp(remoteRoot, prune, ignoreLineEndings);
+  }
+
+  private async hashTreeBySftp(root: string, prune: string[], ile: boolean): Promise<Map<string, string>> {
+    const s = await this.sftp();
+    const map = new Map<string, string>();
+    const walk = async (rel: string) => {
+      const list = await new Promise<any[]>((res, rej) => s.readdir(path.posix.join(root, rel), (e, l) => (e ? rej(e) : res(l))));
+      for (const ent of list) {
+        if (prune.includes(ent.filename)) continue;
+        const childRel = rel ? `${rel}/${ent.filename}` : ent.filename;
+        if (ent.attrs.isDirectory()) await walk(childRel);
+        else if (ent.attrs.isFile()) {
+          const buf = await this.readFile(path.posix.join(root, childRel));
+          if (buf) map.set(childRel, sha256(buf, ile));
+        }
+      }
+    };
+    try { await walk(''); } catch (e: any) { if (e.code !== 2) throw e; }
+    return map;
+  }
+
+  async readFile(remotePath: string): Promise<Buffer | null> {
+    const s = await this.sftp();
+    return new Promise((resolve, reject) => {
+      s.readFile(remotePath, (err: any, data: Buffer) => {
+        if (err) return err.code === 2 ? resolve(null) : reject(err);
+        resolve(data);
+      });
+    });
+  }
+
+  async writeFile(remotePath: string, data: Buffer): Promise<void> {
+    const s = await this.sftp();
+    await this.mkdirp(s, path.posix.dirname(remotePath));
+    await new Promise<void>((resolve, reject) => s.writeFile(remotePath, data, (e) => (e ? reject(e) : resolve())));
+  }
+
+  private async mkdirp(s: SFTPWrapper, dir: string): Promise<void> {
+    const exists = await new Promise<boolean>((res) => s.stat(dir, (e) => res(!e)));
+    if (exists || dir === '/' || dir === '.') return;
+    await this.mkdirp(s, path.posix.dirname(dir));
+    await new Promise<void>((res, rej) => s.mkdir(dir, (e: any) => (e && e.code !== 4 ? rej(e) : res())));
+  }
+}
+
+/** Hash every local file under root, skipping pruned folder names and ignored paths. */
+export async function hashLocalTree(root: string, prune: string[], isIgnored: (rel: string) => boolean, ile: boolean): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  const walk = async (rel: string) => {
+    const dir = path.join(root, rel);
+    let ents: fs.Dirent[];
+    try { ents = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of ents) {
+      if (prune.includes(ent.name)) continue;
+      const childRel = rel ? `${rel}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        if (!isIgnored(childRel + '/')) await walk(childRel);
+      } else if (ent.isFile() && !isIgnored(childRel)) {
+        map.set(childRel, sha256(await fs.promises.readFile(path.join(root, childRel)), ile));
+      }
+    }
+  };
+  await walk('');
+  return map;
+}

@@ -1,0 +1,153 @@
+{
+  "name": "sftp-sync-guard",
+  "displayName": "SFTP Sync Guard",
+  "description": "Hash-checks your files against the server before you edit or upload, so teammates don't overwrite each other. Works alongside the SFTP extension and reads the same .vscode/sftp.json.",
+  "version": "0.1.0",
+  "publisher": "PaulSamy",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.79.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "workspaceContains:.vscode/sftp.json",
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "sftpGuard.showActions",
+        "title": "Actions for This File",
+        "category": "SFTP Guard"
+      },
+      {
+        "command": "sftpGuard.checkActiveFile",
+        "title": "Check This File Against Server",
+        "category": "SFTP Guard"
+      },
+      {
+        "command": "sftpGuard.checkAll",
+        "title": "Check All Files Against Server",
+        "category": "SFTP Guard"
+      },
+      {
+        "command": "sftpGuard.syncFromServer",
+        "title": "Sync This File From Server",
+        "category": "SFTP Guard"
+      },
+      {
+        "command": "sftpGuard.compare",
+        "title": "Compare This File With Server",
+        "category": "SFTP Guard"
+      },
+      {
+        "command": "sftpGuard.forceUpload",
+        "title": "Upload This File (Overwrite Server)",
+        "category": "SFTP Guard"
+      },
+      {
+        "command": "sftpGuard.allowEditing",
+        "title": "Edit Anyway (Overwrite on Save)",
+        "category": "SFTP Guard"
+      },
+      {
+        "command": "sftpGuard.reconnect",
+        "title": "Reconnect / Reload sftp.json",
+        "category": "SFTP Guard"
+      },
+      {
+        "command": "sftpGuard.checkForUpdates",
+        "title": "Check for Updates",
+        "category": "SFTP Guard"
+      },
+      {
+        "command": "sftpGuard.setGithubToken",
+        "title": "Set GitHub Token (private repo updates)",
+        "category": "SFTP Guard"
+      }
+    ],
+    "configuration": {
+      "title": "SFTP Sync Guard",
+      "properties": {
+        "sftpGuard.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Turn the guard on or off."
+        },
+        "sftpGuard.uploadOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Let SFTP Guard upload on save, after checking that the server hasn't changed since your last sync. Set \"uploadOnSave\": false in .vscode/sftp.json when this is on, otherwise the SFTP extension uploads too and can't be stopped."
+        },
+        "sftpGuard.pollInterval": {
+          "type": "number",
+          "default": 20,
+          "minimum": 0,
+          "description": "Seconds between re-checks of the files you have open (0 = only check on open/focus/save)."
+        },
+        "sftpGuard.ignoreLineEndings": {
+          "type": "boolean",
+          "default": false,
+          "description": "Treat CRLF and LF as equal when hashing. Turn on only if one side converts line endings; slower on the server."
+        },
+        "sftpGuard.scanPrune": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            ".git",
+            "node_modules"
+          ],
+          "description": "Folder names skipped by 'Check All Files' on both sides (in addition to sftp.json's ignore)."
+        },
+        "sftpGuard.profile": {
+          "type": "string",
+          "default": "",
+          "description": "sftp.json profile to use when it has 'profiles'. Empty = use defaultProfile."
+        },
+        "sftpGuard.checkForUpdates": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check GitHub Releases for a new version once a day."
+        },
+        "sftpGuard.updateRepo": {
+          "type": "string",
+          "default": "",
+          "description": "GitHub repo (owner/name) to get updates from. Empty = the repo in this extension's package.json."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -w -p .",
+    "package": "vsce package",
+    "test": "npm run compile && node test/run.js",
+    "release": "npm version patch -m \"Release v%s\" && git push --follow-tags",
+    "release:minor": "npm version minor -m \"Release v%s\" && git push --follow-tags"
+  },
+  "dependencies": {
+    "ignore": "^5.3.2",
+    "jsonc-parser": "^3.3.1",
+    "ssh2": "^1.16.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/ssh2": "^1.15.0",
+    "@types/vscode": "~1.79.0",
+    "@vscode/vsce": "^3.2.0",
+    "typescript": "^5.6.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PaulSamy/sftp-sync-guard.git"
+  },
+  "homepage": "https://github.com/PaulSamy/sftp-sync-guard#readme",
+  "bugs": {
+    "url": "https://github.com/PaulSamy/sftp-sync-guard/issues"
+  }
+}

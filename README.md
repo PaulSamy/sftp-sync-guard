@@ -1,0 +1,116 @@
+# SFTP Sync Guard
+
+Stops you and your teammate from overwriting each other's work on the server.
+It works next to the **SFTP** extension and reads the same `.vscode/sftp.json`, so there is nothing new to configure.
+
+## What it does
+
+- **Checks on open.** When you open or switch to a file, it asks the server for that file's SHA-256 hash over SSH. The hash is computed on the server, so nothing is downloaded. It takes a few milliseconds.
+- **Blocks stale files.** If the server has a newer version, the editor turns **read-only** and you get a prompt:
+  - **Sync from server**: download the server version.
+  - **Compare**: open a side-by-side diff of server and local.
+  - **Edit anyway (overwrite on save)**: the bypass. You can edit, and your next save replaces the server copy.
+- **Guards every save.** Before uploading, it re-checks the server. If someone uploaded in the meantime, you get **Overwrite server / Compare / Don't upload**. Your save stays on disk either way.
+- **Re-checks open files** every 20 seconds and when VS Code regains focus, so you notice your teammate's upload while you have the file open.
+- **Check All Files.** Hashes the whole project on both sides (one command on the server) and lists everything that differs. It also offers safe bulk actions: *download all files only the server changed* and *upload all files only you changed*.
+- **Status bar** shows the active file's state. Click it for actions.
+
+| Status | Meaning | Editing |
+|---|---|---|
+| ✓ Synced | local = server | allowed |
+| ⬆ Not uploaded | you changed it, server unchanged since your last sync | allowed |
+| ⬇ Server newer | someone uploaded, you didn't change it | **blocked** |
+| ⛔ Conflict | both sides changed since your last sync | **blocked** |
+| ? Differs | different, and this machine has no sync record yet | **blocked** |
+
+### How it tells "my edit" from "my friend's upload"
+
+For each file it remembers the server hash from the last time **this machine** downloaded or uploaded it (the *base*). If the server still matches the base, the difference is yours and uploading is safe. If the server no longer matches the base, someone else changed it.
+
+The first time you open a file that already matches the server, that becomes its base automatically. Running **Check All Files** once records a base for every file in one go.
+
+## Setup (both of you)
+
+1. Install the `.vsix`: **Extensions** panel → `…` menu → **Install from VSIX…**, or from a terminal:
+
+   ```powershell
+   code --install-extension sftp-sync-guard-0.1.0.vsix
+   ```
+
+2. Open the project. If `sftp.json` has `"uploadOnSave": true`, you'll be asked to switch it off. Choose **Turn it off in sftp.json**. After that, SFTP Guard does the upload-on-save and checks the server first.
+
+   > **Why:** VS Code doesn't let one extension cancel another extension's save upload. While the SFTP extension uploads on save, SFTP Guard can only *warn* you that it overwrote something. It can't stop the upload.
+
+3. Run **SFTP Guard: Check All Files Against Server** once, from the command palette (Ctrl+Shift+P).
+
+Everything else in the SFTP extension (download, upload folder, remote explorer, sync commands) keeps working as before. Those commands don't go through the guard, though.
+
+## Settings
+
+| Setting | Default | |
+|---|---|---|
+| `sftpGuard.enabled` | `true` | Turn the guard on or off |
+| `sftpGuard.uploadOnSave` | `true` | SFTP Guard uploads after a successful check. Keep `uploadOnSave: false` in sftp.json. |
+| `sftpGuard.pollInterval` | `20` | Seconds between re-checks of open files. `0` turns this off. |
+| `sftpGuard.ignoreLineEndings` | `false` | Treat CRLF and LF as equal. Only needed if one side converts line endings. |
+| `sftpGuard.scanPrune` | `[".git","node_modules"]` | Folder names skipped by *Check All Files* |
+| `sftpGuard.profile` | `""` | Which `profiles` entry to use. Empty means `defaultProfile`. |
+
+The guard also follows the `ignore` and `ignoreFile` settings in sftp.json.
+
+## Supported sftp.json
+
+- `host`, `port`, `username`, `password`, `privateKeyPath`, `passphrase` (string or `true` to prompt), `agent`, `remotePath`, `context`, `ignore`, `ignoreFile`, `profiles` + `defaultProfile`, `connectTimeout`, and multiple configs in an array.
+- If there is no password and no key, it asks for the password once per session.
+- **Not supported:** `protocol: "ftp"`, `hop` (jump hosts), `sshConfigPath` host aliases, `interactiveAuth`.
+
+## Server requirements
+
+Any Linux server with `sha256sum` (coreutils) or `shasum`. An account that can only do SFTP (no shell) still works: the extension downloads the file and hashes it locally, which is slower.
+
+## Commands
+
+All of these are in the command palette under **SFTP Guard:**:
+
+- Check This File
+- Check All Files
+- Sync This File From Server
+- Compare This File With Server
+- Upload This File (Overwrite Server)
+- Edit Anyway
+- Actions for This File
+- Reconnect / Reload sftp.json
+
+The log is in **Output → SFTP Guard**.
+
+## Updates
+
+Once a day the extension checks this repo's latest GitHub Release. When there's a newer version, you get **Install update / Release notes / Skip this version**. Install downloads the `.vsix`, installs it, and offers to reload VS Code.
+
+- Check right away: **SFTP Guard: Check for Updates**.
+- **Private repo:** each person runs **SFTP Guard: Set GitHub Token** once and pastes a fine-grained token with *Contents: read* on this repo. The token is kept in VS Code's secret storage and is only sent to `api.github.com`.
+- Turn off automatic checks with `sftpGuard.checkForUpdates: false`.
+
+## Releasing a new version
+
+1. Add a `## x.y.z` section to `CHANGELOG.md` and commit.
+2. Bump the version, commit, tag, and push:
+
+   ```powershell
+   npm run release
+   ```
+
+   That bumps the patch number (0.1.0 → 0.1.1). Use `npm run release:minor` for 0.1.x → 0.2.0.
+
+3. GitHub Actions runs the tests, builds the `.vsix`, and publishes a Release. The release notes come from the changelog section. Everyone's VS Code offers the update within a day, or right away with *Check for Updates*.
+
+## Development
+
+```powershell
+npm install
+npm run compile
+node test/run.js
+npm run package
+```
+
+`node test/run.js` starts a local test SSH server and runs the end-to-end checks.
