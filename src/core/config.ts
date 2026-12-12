@@ -149,6 +149,18 @@ export function remotePathFor(cfg: SftpConfig, rel: string): string {
   return path.posix.join(cfg.remotePath, rel);
 }
 
+const BUILT_IN = ignore().add(DEFAULT_IGNORE);
+
+/**
+ * Files that are never uploaded, by any command, even "Upload Once": .vscode (sftp.json with
+ * the server password), .git, and whatever sftp.json's own ignore lists. Paths outside the
+ * project folder are refused too.
+ */
+export function neverUpload(cfg: SftpConfig, rel: string): boolean {
+  if (!rel || rel.startsWith('../') || rel === '..' || path.isAbsolute(rel)) return true;
+  return BUILT_IN.ignores(rel) || cfg.sftpIgnoreMatcher.ignores(rel);
+}
+
 const WIN_BAD_CHAR = /[<>:"|?*\\\x00-\x1f]/;
 const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\.|$)/i;
 

@@ -5,7 +5,7 @@ import * as path from 'path';
 import * as jsonc from 'jsonc-parser';
 import ignore from 'ignore';
 import { isProtected } from './core/config';
-import { SftpConfig, parseSftpJson, configForFile, relPath, isIgnored, remotePathFor, windowsNameProblem } from './core/config';
+import { SftpConfig, parseSftpJson, configForFile, relPath, isIgnored, remotePathFor, windowsNameProblem, neverUpload } from './core/config';
 import { RemoteClient, Credentials, hashLocalTree } from './core/remote';
 import { Updater } from './updater';
 import { SyncProgress } from './progressPanel';
@@ -481,6 +481,7 @@ class Guard implements vscode.Disposable, ViewModel {
     if (remote !== local) {
       const overwrote = remote !== null && remote !== base;
       const old = remote !== null ? await this.backupServerCopy(t, remote, overwrote ? 'overwritten with "Overwrite server"' : undefined) : null;
+      this.refuseNeverUpload(t.cfg, t.rel);
       await this.rc(t).writeFile(t.remotePath, data);
       this.backup(t, 'uploaded', data);
       await this.recordChange(t, data, remote, old, overwrote);
@@ -1309,6 +1310,7 @@ class Guard implements vscode.Disposable, ViewModel {
       return;
     }
     try {
+      this.refuseNeverUpload(cfg, rel);
       await this.client(cfg).writeFile(remotePathFor(cfg, rel), fs.readFileSync(uri.fsPath));
       this.log(`Uploaded ${rel} (ignored by SFTP Guard: no check)`);
       vscode.window.setStatusBarMessage(`$(cloud-upload) Uploaded ${path.basename(uri.fsPath)} (not checked: ignored)`, 3000);
@@ -1325,10 +1327,19 @@ class Guard implements vscode.Disposable, ViewModel {
   }
 
   /** Deliberately upload a protected file once (server copy is backed up first). */
+  /** Last check before any upload: .vscode (sftp.json), .git and sftp.json's ignore list never leave this PC. */
+  private refuseNeverUpload(cfg: SftpConfig, rel: string) {
+    if (neverUpload(cfg, rel)) throw new Error(`${rel} is never uploaded (it is in .vscode, .git or sftp.json's ignore list)`);
+  }
+
   private async uploadOnce(uri: vscode.Uri) {
     const cfg = configForFile(this.allConfigs(), uri.fsPath);
     if (!cfg) return;
     const rel = relPath(cfg, uri.fsPath);
+    if (neverUpload(cfg, rel)) {
+      vscode.window.showInformationMessage(`${rel} is never uploaded: files in .vscode (like sftp.json with your password), .git, and sftp.json's ignore list always stay on this PC.`);
+      return;
+    }
     const ok = await vscode.window.showWarningMessage(`Upload ${rel} to the server?`, {
       modal: true,
       detail: `This file is ${this.protectReason(cfg, rel)}, so it is normally never uploaded. Uploading replaces the server's copy (it is backed up first). It stays ignored afterwards.`,
@@ -1339,6 +1350,7 @@ class Guard implements vscode.Disposable, ViewModel {
       const data = fs.readFileSync(uri.fsPath);
       const remote = await this.client(cfg).hashFile(t.remotePath, false);
       const old = remote !== null ? await this.backupServerCopy(t, remote, 'protected file, uploaded once') : null;
+      this.refuseNeverUpload(cfg, rel);
       await this.client(cfg).writeFile(t.remotePath, data);
       this.backup(t, 'uploaded', data, 'protected file, uploaded once');
       await this.recordChange(t, data, remote, old, false);

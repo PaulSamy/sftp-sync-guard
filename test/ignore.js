@@ -34,3 +34,18 @@ try {
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }
+
+// Never uploaded, by any command
+{
+  const root2 = fs.mkdtempSync(path.join(os.tmpdir(), 'sftpguard-never-'));
+  try {
+    const [cfg] = c.parseSftpJson(JSON.stringify({ host: 'h', username: 'u', remotePath: '/var/www', ignore: ['secrets/', '!.vscode'] }), root2);
+    for (const r of ['.vscode/sftp.json', '.vscode/settings.json', 'sub/.vscode/sftp.json', '.git/config', 'secrets/key.pem', '../outside.php', '']) {
+      assert.ok(c.neverUpload(cfg, r), `${r} must never be uploaded`);
+    }
+    for (const r of ['index.php', 'vscode/readme.md', 'my.vscode.txt']) assert.ok(!c.neverUpload(cfg, r), `${r} may be uploaded`);
+    console.log('All never-upload checks passed.');
+  } finally {
+    fs.rmSync(root2, { recursive: true, force: true });
+  }
+}

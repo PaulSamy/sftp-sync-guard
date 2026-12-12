@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.8
+
+- **sftp.json can never be uploaded.** Files in `.vscode` (where sftp.json keeps the server password), `.git`, and anything on sftp.json's own ignore list never leave this PC, whatever the command. Before, **Upload Once** from the Command Palette could still send them after one question. Every upload now does a last check right before writing to the server.
+
 ## 0.5.7
 
 - **Server files Windows can't store are skipped.** Linux allows names like `2a09:bac1::61.txt` (with `:`), but Windows can't create them, so they used to fail on every Download all and show up after every check. Checks now leave them out, and the check page and the SFTP Guard output say how many were skipped and why.
