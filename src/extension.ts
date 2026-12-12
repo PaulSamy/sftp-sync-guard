@@ -90,7 +90,12 @@ class Guard implements vscode.Disposable, ViewModel {
       vscode.window.onDidChangeWindowState((s) => { if (s.focused) { this.checkVisible(); this.refreshTeam(true, true); } }),
       vscode.workspace.onWillSaveTextDocument((e) => this.onWillSave(e)),
       vscode.workspace.onDidSaveTextDocument((d) => this.onDidSave(d)),
-      vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('sftpGuard') && this.restartPolling()),
+      vscode.workspace.onDidChangeConfiguration((e) => {
+        if (!e.affectsConfiguration('sftpGuard')) return;
+        if (e.affectsConfiguration('sftpGuard.profile')) this.reload();
+        if (e.affectsConfiguration('sftpGuard.yourName')) { this.nameCache = undefined; this.teamProvider.refresh(); }
+        this.restartPolling();
+      }),
       vscode.workspace.onDidCloseTextDocument(() => this.fire()),
       this.view.onDidChangeVisibility((e) => { if (e.visible && !this.scan && !this.scanning && this.allConfigs().length) this.checkAll(); }),
       this.view, this.changed,
@@ -106,6 +111,7 @@ class Guard implements vscode.Disposable, ViewModel {
     setTimeout(() => this.pruneBackups(), 15000);
     setTimeout(() => this.refreshTeam(true), 4000);
     this.warnAboutSftpUploadOnSave();
+    setTimeout(() => this.askNameOnce(), 6000);
     this.onActiveEditor(vscode.window.activeTextEditor);
   }
 
@@ -802,6 +808,13 @@ class Guard implements vscode.Disposable, ViewModel {
     reg('sftpGuard.backup.restore', safe((a) => this.restoreBackup(a)));
     reg('sftpGuard.backup.browse', safe(() => this.browseBackups()));
     reg('sftpGuard.backup.openFolder', safe(() => this.openBackupFolder()));
+    reg('sftpGuard.openSettings', () => vscode.commands.executeCommand('workbench.action.openSettings', '@ext:PaulSamy.sftp-sync-guard'));
+    reg('sftpGuard.switchProfile', safe(() => this.switchProfile()));
+    reg('sftpGuard.setName', safe(async () => {
+      const cur = this.yourName();
+      const name = await vscode.window.showInputBox({ title: 'SFTP Guard: your name', value: cur, prompt: 'Shown to your teammate in Team Changes.', ignoreFocusOut: true });
+      if (name !== undefined) await vscode.workspace.getConfiguration('sftpGuard').update('yourName', name.trim(), vscode.ConfigurationTarget.Global);
+    }));
     reg('sftpGuard.team.refresh', safe(() => this.refreshTeam(false)));
     reg('sftpGuard.team.showChangelog', safe(() => this.showChangelog()));
   }
@@ -885,6 +898,7 @@ class Guard implements vscode.Disposable, ViewModel {
     return this.allConfigs().map((c) => ({
       key: c.key, label: c.name ? `${c.name} (${c.username}@${c.host})` : `${c.username}@${c.host}`,
       remotePath: c.remotePath, connected: !!this.clients.get(c.key)?.connected, error: this.serverErr.get(c.key),
+      profile: c.profile, profiles: c.profiles,
     }));
   }
 
@@ -941,6 +955,44 @@ class Guard implements vscode.Disposable, ViewModel {
   }
 
   // ---------------------------------------------------------------- sftp.json uploadOnSave clash
+
+  // ---------------------------------------------------------------- settings helpers
+
+  /** Ask for a display name once, if we'd otherwise show a generic Windows user name. */
+  private async askNameOnce() {
+    const s = this.settings;
+    if (!s.enabled || !s.changelogEnabled || s.yourName.trim() || !this.allConfigs().length) return;
+    if (this.ctx.globalState.get('askedName')) return;
+    let git = '';
+    try { git = execFileSync('git', ['config', '--global', 'user.name'], { timeout: 2000, windowsHide: true }).toString().trim(); } catch { /* no git */ }
+    if (git) return; // a real name is already available
+    await this.ctx.globalState.update('askedName', true);
+    let fallback = 'you';
+    try { fallback = os.userInfo().username; } catch { /* ignore */ }
+    const name = await vscode.window.showInputBox({
+      title: 'SFTP Guard: your name',
+      prompt: `Shown to your teammate in Team Changes, e.g. "Paul uploaded index.php". Right now you'd appear as "${fallback}".`,
+      placeHolder: 'Your name', ignoreFocusOut: true,
+    });
+    if (name?.trim()) await vscode.workspace.getConfiguration('sftpGuard').update('yourName', name.trim(), vscode.ConfigurationTarget.Global);
+  }
+
+  private async switchProfile() {
+    const withProfiles = this.allConfigs().filter((c) => c.profiles.length);
+    if (!withProfiles.length) {
+      const pick = await vscode.window.showInformationMessage('Your .vscode/sftp.json has no "profiles", so there is only one server.', 'Open sftp.json');
+      if (pick) {
+        const folder = [...this.configs.keys()][0];
+        if (folder) await vscode.window.showTextDocument(vscode.Uri.file(path.join(folder, '.vscode', 'sftp.json')));
+      }
+      return;
+    }
+    const cfg = withProfiles[0];
+    const pick = await vscode.window.showQuickPick(cfg.profiles.map((p) => ({ label: p, description: p === cfg.profile ? 'current' : '' })), { title: 'Which server should SFTP Guard watch?' });
+    if (!pick || pick.label === cfg.profile) return;
+    await vscode.workspace.getConfiguration('sftpGuard').update('profile', pick.label, vscode.ConfigurationTarget.Workspace);
+    vscode.window.showInformationMessage(`SFTP Guard now watches profile "${pick.label}". (The SFTP extension has its own profile switch: "SFTP: Set Profile".)`);
+  }
 
   private async warnAboutSftpUploadOnSave() {
     if (!this.settings.enabled || !this.settings.uploadOnSave) return;

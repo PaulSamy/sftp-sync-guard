@@ -5,7 +5,7 @@ import * as path from 'path';
 import { SyncState, STATE_LABEL } from './core/state';
 
 export interface ViewRow { uri: vscode.Uri; rel: string; state: SyncState | 'offline' | 'checking'; }
-export interface ViewServer { key: string; label: string; remotePath: string; connected: boolean; error?: string; }
+export interface ViewServer { key: string; label: string; remotePath: string; connected: boolean; error?: string; profile?: string; profiles: string[]; }
 export interface ViewModel {
   readonly onDidChange: vscode.Event<void>;
   servers(): ViewServer[];
@@ -125,6 +125,11 @@ export class GuardTreeProvider implements vscode.TreeDataProvider<Node> {
         it.iconPath = new vscode.ThemeIcon(n.s.error ? 'debug-disconnect' : 'server',
           new vscode.ThemeColor(n.s.error ? 'errorForeground' : 'disabledForeground'));
         it.contextValue = 'server';
+        if (n.s.profiles.length) {
+          it.label = `${n.s.label} · ${n.s.profile ?? 'no profile'}`;
+          it.tooltip += `\n\nProfile: ${n.s.profile ?? 'none'} (click to switch: ${n.s.profiles.join(', ')})`;
+          it.command = { command: 'sftpGuard.switchProfile', title: 'Switch profile' };
+        }
         return it;
       }
       case 'group': {

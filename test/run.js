@@ -64,6 +64,9 @@ const ok = (name) => { passed++; console.log('  ✓ ' + name); };
   // profiles + array form
   const multi = parseSftpJson(`[{"context":"a","host":"h","username":"u","remotePath":"/r","profiles":{"dev":{"remotePath":"/dev"}},"defaultProfile":"dev"},{"context":"b","host":"h2","username":"u"}]`, me);
   assert.equal(multi[0].remotePath, '/dev'); assert.equal(multi[1].host, 'h2'); assert.ok(multi[0].isArray);
+  assert.deepEqual(multi[0].profiles, ['dev']); assert.equal(multi[0].profile, 'dev'); assert.deepEqual(multi[1].profiles, []);
+  const over = parseSftpJson(`{"host":"h","username":"u","remotePath":"/r","profiles":{"dev":{"remotePath":"/dev"},"prod":{"remotePath":"/prod"}},"defaultProfile":"dev"}`, me, 'prod');
+  assert.equal(over[0].remotePath, '/prod'); assert.equal(over[0].profile, 'prod');
   ok('profiles and multi-config arrays');
 
   const server = await start({ port: PORT, user: 'dev', password: 'devpass' });

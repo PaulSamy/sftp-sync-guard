@@ -27,6 +27,9 @@ export interface SftpConfig {
   /** Raw index in the sftp.json array (or 0), for editing the file later. */
   index: number;
   isArray: boolean;
+  /** Profile names in sftp.json (empty if none) and the one in use. */
+  profiles: string[];
+  profile?: string;
 }
 
 const DEFAULT_IGNORE = ['.vscode', '.git', '.DS_Store'];
@@ -49,8 +52,9 @@ export function parseSftpJson(text: string, workspaceRoot: string, profileOverri
 function resolveEntry(entry: any, index: number, isArray: boolean, root: string, profileOverride?: string): SftpConfig {
   let cfg: any = { ...entry };
   const profileName = profileOverride || entry.defaultProfile;
-  if (entry.profiles && profileName && entry.profiles[profileName]) {
-    cfg = { ...cfg, ...entry.profiles[profileName] };
+  const usedProfile = entry.profiles && profileName && entry.profiles[profileName] ? profileName as string : undefined;
+  if (usedProfile) {
+    cfg = { ...cfg, ...entry.profiles[usedProfile] };
   }
   delete cfg.profiles;
 
@@ -83,6 +87,8 @@ function resolveEntry(entry: any, index: number, isArray: boolean, root: string,
     ignoreMatcher: ig,
     index,
     isArray,
+    profiles: entry.profiles ? Object.keys(entry.profiles) : [],
+    profile: usedProfile,
   };
 }
 

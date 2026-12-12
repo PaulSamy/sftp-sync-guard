@@ -5,6 +5,8 @@
 - **Team Changes**: every upload is recorded in a shared changelog on the server, kept in the SSH home folder and never in the website. The panel shows who changed which file and when, with +/− lines. **Show Changelog** opens the full history grouped by day.
 - **You find out when your teammate uploads.** The changelog is checked every 20 seconds. You get a popup and a status bar alert that stays until you look. The affected files are marked ↓ in the Explorer and lock right away if open. If you have unsaved edits in one, you get a warning with Compare.
 - **Backups**: every replaced or uploaded version is kept on your computer, compressed and stored once per unique content. The limits are 5 GB and 30 days, and the oldest versions go first. Compare or restore any version from the panel.
+- ⚙ **Settings** button in the panel opens only SFTP Guard's settings. **Set Your Name** sets the name shown to your teammate, and you're asked once if you'd otherwise appear as a generic Windows user name.
+- If sftp.json has **profiles**, the server line shows the active one. Click it to switch which server SFTP Guard watches.
 - Calmer, easier-to-read Sync Status: one summary line, plain groups (Both changed, Teammate changed, Different, Your changes), and no stray colours from other extensions.
 
 ## 0.2.0

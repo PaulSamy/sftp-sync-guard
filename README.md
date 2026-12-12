@@ -95,6 +95,8 @@ Everything else in the SFTP extension (download, upload folder, remote explorer,
 
 ## Settings
 
+Open them with the ⚙ button at the top of the SFTP Guard panel, or with Ctrl+, and a search for `sftpGuard`. **SFTP Guard: Set Your Name** changes the name your teammate sees. If sftp.json has profiles, click the server line in the panel to switch which one is watched.
+
 | Setting | Default | |
 |---|---|---|
 | `sftpGuard.enabled` | `true` | Turn the guard on or off |

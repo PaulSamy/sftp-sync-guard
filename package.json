@@ -121,6 +121,24 @@
         "title": "Open Backup Folder",
         "category": "SFTP Guard",
         "icon": "$(folder-opened)"
+      },
+      {
+        "command": "sftpGuard.openSettings",
+        "title": "Settings",
+        "category": "SFTP Guard",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "sftpGuard.switchProfile",
+        "title": "Switch Server Profile",
+        "category": "SFTP Guard",
+        "icon": "$(arrow-swap)"
+      },
+      {
+        "command": "sftpGuard.setName",
+        "title": "Set Your Name",
+        "category": "SFTP Guard",
+        "icon": "$(account)"
       }
     ],
     "configuration": {
@@ -310,6 +328,26 @@
           "command": "sftpGuard.backup.openFolder",
           "when": "view == sftpGuard.backups",
           "group": "navigation@2"
+        },
+        {
+          "command": "sftpGuard.openSettings",
+          "when": "view == sftpGuard.status",
+          "group": "navigation@9"
+        },
+        {
+          "command": "sftpGuard.setName",
+          "when": "view == sftpGuard.status",
+          "group": "1_more@0"
+        },
+        {
+          "command": "sftpGuard.switchProfile",
+          "when": "view == sftpGuard.status",
+          "group": "1_more@0"
+        },
+        {
+          "command": "sftpGuard.setName",
+          "when": "view == sftpGuard.team",
+          "group": "1_more@1"
         }
       ],
       "view/item/context": [
@@ -377,6 +415,11 @@
           "command": "sftpGuard.syncFromServer",
           "when": "view == sftpGuard.team && viewItem == teamChange",
           "group": "inline@1"
+        },
+        {
+          "command": "sftpGuard.switchProfile",
+          "when": "view == sftpGuard.status && viewItem == server",
+          "group": "inline@0"
         }
       ],
       "commandPalette": [
