@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- **Team Changes**: every upload is recorded in a shared changelog on the server, kept in the SSH home folder and never in the website. The panel shows who changed which file and when, with +/− lines. **Show Changelog** opens the full history grouped by day.
+- **You find out when your teammate uploads.** The changelog is checked every 20 seconds. You get a popup and a status bar alert that stays until you look. The affected files are marked ↓ in the Explorer and lock right away if open. If you have unsaved edits in one, you get a warning with Compare.
+- **Backups**: every replaced or uploaded version is kept on your computer, compressed and stored once per unique content. The limits are 5 GB and 30 days, and the oldest versions go first. Compare or restore any version from the panel.
+- Calmer, easier-to-read Sync Status: one summary line, plain groups (Both changed, Teammate changed, Different, Your changes), and no stray colours from other extensions.
+
 ## 0.2.0
 
 - New **SFTP Guard panel** in the Activity Bar. It shows the server connection, open files, and every out-of-sync file grouped into Conflicts, Changed on Server, and Not Uploaded. Each file has inline Compare, Download, and Upload buttons, and each group has Download all and Upload all. A badge on the icon counts the files that need attention.

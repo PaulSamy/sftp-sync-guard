@@ -150,6 +150,15 @@ const ok = (name) => { passed++; console.log('  ✓ ' + name); };
   assert.equal(shQuote("a'b"), `'a'\\''b'`);
   ok('shell quoting');
 
+  // ---- shared changelog file: both people append, both read it back
+  const logPath = toBash(path.join(tmp, 'home', '.sftp-guard', 'changelog-test.jsonl'));
+  await mine.appendFile(logPath, JSON.stringify({ time: 1, who: 'Paul', rel: 'a.php' }) + '\n');
+  await theirs.appendFile(logPath, JSON.stringify({ time: 2, who: 'Ahmed', rel: 'b.php' }) + '\n');
+  const tail = await mine.tailFile(logPath, 500);
+  assert.deepEqual(tail.trim().split('\n').map((l) => JSON.parse(l).who), ['Paul', 'Ahmed']);
+  assert.equal(await mine.tailFile(logPath + '.missing', 5), '');
+  ok('shared changelog: both append to one server file, folder created, tail reads it');
+
   mine.close(); theirs.close(); server.close();
 
   // ---- SFTP-only account (no shell): falls back to download+hash

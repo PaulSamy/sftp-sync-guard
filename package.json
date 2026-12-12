@@ -85,6 +85,42 @@
         "title": "Upload All",
         "category": "SFTP Guard",
         "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "sftpGuard.team.refresh",
+        "title": "Refresh Team Changes",
+        "category": "SFTP Guard",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "sftpGuard.team.showChangelog",
+        "title": "Show Changelog",
+        "category": "SFTP Guard",
+        "icon": "$(book)"
+      },
+      {
+        "command": "sftpGuard.backup.compare",
+        "title": "Compare Backup With Current File",
+        "category": "SFTP Guard",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "sftpGuard.backup.restore",
+        "title": "Restore This Version",
+        "category": "SFTP Guard",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "sftpGuard.backup.browse",
+        "title": "Search All Backups",
+        "category": "SFTP Guard",
+        "icon": "$(search)"
+      },
+      {
+        "command": "sftpGuard.backup.openFolder",
+        "title": "Open Backup Folder",
+        "category": "SFTP Guard",
+        "icon": "$(folder-opened)"
       }
     ],
     "configuration": {
@@ -152,6 +188,48 @@
           "default": 10,
           "minimum": 0,
           "description": "Minutes between automatic full checks of all files, so teammates' uploads show up in the Explorer (0 = off)."
+        },
+        "sftpGuard.yourName": {
+          "type": "string",
+          "default": "",
+          "description": "Your name in the team changelog. Empty = your Git user.name, or your Windows user name."
+        },
+        "sftpGuard.changelog.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Record every upload (who, which file, +/- lines) in a shared changelog on the server."
+        },
+        "sftpGuard.changelog.remoteFile": {
+          "type": "string",
+          "default": "",
+          "description": "Changelog file on the server. Empty = ~/.sftp-guard/changelog-<project>.jsonl in the SSH user's home (never inside the website). If you and your teammate log in as different SSH users, set both to the same writable path."
+        },
+        "sftpGuard.changelog.notify": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a notification when a teammate uploads."
+        },
+        "sftpGuard.backup.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Keep a local copy of every version that is uploaded or replaced."
+        },
+        "sftpGuard.backup.folder": {
+          "type": "string",
+          "default": "",
+          "description": "Where backups are kept. Empty = Documents\\SFTP Guard Backups\\<project>."
+        },
+        "sftpGuard.backup.maxSizeGB": {
+          "type": "number",
+          "default": 5,
+          "minimum": 0,
+          "description": "Maximum disk space for backups per project (oldest versions are removed first). 0 = no size limit."
+        },
+        "sftpGuard.backup.maxAgeDays": {
+          "type": "number",
+          "default": 30,
+          "minimum": 0,
+          "description": "Delete backups older than this many days. 0 = keep until the size limit is reached."
         }
       }
     },
@@ -170,6 +248,15 @@
           "id": "sftpGuard.status",
           "name": "Sync Status",
           "icon": "resources/activity.svg"
+        },
+        {
+          "id": "sftpGuard.team",
+          "name": "Team Changes"
+        },
+        {
+          "id": "sftpGuard.backups",
+          "name": "Backups",
+          "visibility": "collapsed"
         }
       ]
     },
@@ -177,6 +264,14 @@
       {
         "view": "sftpGuard.status",
         "contents": "No .vscode/sftp.json found in this workspace.\nOpen the project folder that has your SFTP config, or create one:\n[Create SFTP config](command:sftp.config)"
+      },
+      {
+        "view": "sftpGuard.team",
+        "contents": "No uploads recorded yet.\nEvery upload made through SFTP Guard (by you or your teammate) is listed here with who changed what.\n[Show Changelog](command:sftpGuard.team.showChangelog)"
+      },
+      {
+        "view": "sftpGuard.backups",
+        "contents": "No backups yet.\nA copy is saved every time a file is uploaded, or replaced by a download or an overwrite.\n[Open Backup Folder](command:sftpGuard.backup.openFolder)"
       }
     ],
     "menus": {
@@ -195,6 +290,26 @@
           "command": "sftpGuard.checkForUpdates",
           "when": "view == sftpGuard.status",
           "group": "1_more@2"
+        },
+        {
+          "command": "sftpGuard.team.showChangelog",
+          "when": "view == sftpGuard.team",
+          "group": "navigation@1"
+        },
+        {
+          "command": "sftpGuard.team.refresh",
+          "when": "view == sftpGuard.team",
+          "group": "navigation@2"
+        },
+        {
+          "command": "sftpGuard.backup.browse",
+          "when": "view == sftpGuard.backups",
+          "group": "navigation@1"
+        },
+        {
+          "command": "sftpGuard.backup.openFolder",
+          "when": "view == sftpGuard.backups",
+          "group": "navigation@2"
         }
       ],
       "view/item/context": [
@@ -247,6 +362,21 @@
           "command": "sftpGuard.allowEditing",
           "when": "view == sftpGuard.status && viewItem =~ /differs/",
           "group": "1_actions@4"
+        },
+        {
+          "command": "sftpGuard.backup.compare",
+          "when": "view == sftpGuard.backups && viewItem == backup",
+          "group": "inline@1"
+        },
+        {
+          "command": "sftpGuard.backup.restore",
+          "when": "view == sftpGuard.backups && viewItem == backup",
+          "group": "inline@2"
+        },
+        {
+          "command": "sftpGuard.syncFromServer",
+          "when": "view == sftpGuard.team && viewItem == teamChange",
+          "group": "inline@1"
         }
       ],
       "commandPalette": [
@@ -257,6 +387,14 @@
         {
           "command": "sftpGuard.uploadGroup",
           "when": "false"
+        },
+        {
+          "command": "sftpGuard.backup.compare",
+          "when": "false"
+        },
+        {
+          "command": "sftpGuard.backup.restore",
+          "when": "false"
         }
       ]
     }
@@ -265,7 +403,7 @@
     "compile": "tsc -p .",
     "watch": "tsc -w -p .",
     "package": "vsce package",
-    "test": "npm run compile && node test/run.js",
+    "test": "npm run compile && node test/backup.js && node test/run.js",
     "release": "npm version patch -m \"Release v%s\" && git push --follow-tags",
     "release:minor": "npm version minor -m \"Release v%s\" && git push --follow-tags"
   },

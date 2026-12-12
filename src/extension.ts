@@ -6,6 +6,10 @@ import * as jsonc from 'jsonc-parser';
 import { SftpConfig, parseSftpJson, configForFile, relPath, isIgnored, remotePathFor } from './core/config';
 import { RemoteClient, Credentials, hashLocalTree } from './core/remote';
 import { Updater } from './updater';
+import { ChangeEntry, parseChangelog, lineStats, renderChangelog } from './core/changelog';
+import { TeamChangesProvider, BackupsProvider, TeamRow, HistoryRow } from './panels';
+import { execFileSync } from 'child_process';
+import { BackupStore, BackupAction, BackupEntry, projectFolderName } from './core/backup';
 import { GuardDecorations, GuardTreeProvider, ViewModel, ViewRow, ViewServer, groupRows, uriFromArg } from './view';
 import { SyncState, classify, isBlocking, uploadIsSafe, sha256, STATE_LABEL } from './core/state';
 
@@ -53,6 +57,15 @@ class Guard implements vscode.Disposable, ViewModel {
   private disposables: vscode.Disposable[] = [];
   private timer?: NodeJS.Timeout;
   private scanTimer?: NodeJS.Timeout;
+  private backups = new Map<string, BackupStore>();
+  private team = new Map<string, ChangeEntry[]>();   // cfg.key -> changelog entries
+  private teamProvider = new TeamChangesProvider(() => this.teamRows());
+  private backupProvider = new BackupsProvider(() => this.history());
+  private teamView = vscode.window.createTreeView('sftpGuard.team', { treeDataProvider: this.teamProvider });
+  private backupView = vscode.window.createTreeView('sftpGuard.backups', { treeDataProvider: this.backupProvider });
+  private nameCache?: string;
+  private unseen: ChangeEntry[] = [];   // teammate uploads not looked at yet
+  private teamStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 49);
   private changed = new vscode.EventEmitter<void>();
   readonly onDidChange = this.changed.event;
   private scan?: { rows: Row[]; total: number; at: number };
@@ -74,7 +87,7 @@ class Guard implements vscode.Disposable, ViewModel {
     this.disposables.push(w,
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.reload()),
       vscode.window.onDidChangeActiveTextEditor((e) => this.onActiveEditor(e)),
-      vscode.window.onDidChangeWindowState((s) => s.focused && this.checkVisible()),
+      vscode.window.onDidChangeWindowState((s) => { if (s.focused) { this.checkVisible(); this.refreshTeam(true, true); } }),
       vscode.workspace.onWillSaveTextDocument((e) => this.onWillSave(e)),
       vscode.workspace.onDidSaveTextDocument((d) => this.onDidSave(d)),
       vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('sftpGuard') && this.restartPolling()),
@@ -82,11 +95,16 @@ class Guard implements vscode.Disposable, ViewModel {
       this.view.onDidChangeVisibility((e) => { if (e.visible && !this.scan && !this.scanning && this.allConfigs().length) this.checkAll(); }),
       this.view, this.changed,
       vscode.window.registerFileDecorationProvider(this.deco),
+      this.teamView, this.backupView,
+      this.teamView.onDidChangeVisibility((e) => { if (e.visible) { this.refreshTeam(false); this.clearTeamAlert(); } }),
+      this.teamStatus,
       vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('sftpGuard.explorerBadges') && this.deco.refresh()),
     );
     this.fire();
     this.restartPolling();
     if (this.settings.enabled && this.settings.scanOnStartup && this.allConfigs().length) setTimeout(() => this.checkAll(), 3000);
+    setTimeout(() => this.pruneBackups(), 15000);
+    setTimeout(() => this.refreshTeam(true), 4000);
     this.warnAboutSftpUploadOnSave();
     this.onActiveEditor(vscode.window.activeTextEditor);
   }
@@ -104,6 +122,14 @@ class Guard implements vscode.Disposable, ViewModel {
       scanOnStartup: c.get<boolean>('scanOnStartup', true),
       scanInterval: c.get<number>('scanInterval', 10),
       profile: c.get<string>('profile', ''),
+      backupEnabled: c.get<boolean>('backup.enabled', true),
+      changelogEnabled: c.get<boolean>('changelog.enabled', true),
+      changelogFile: c.get<string>('changelog.remoteFile', ''),
+      notifyTeam: c.get<boolean>('changelog.notify', true),
+      yourName: c.get<string>('yourName', ''),
+      backupFolder: c.get<string>('backup.folder', ''),
+      backupMaxGB: c.get<number>('backup.maxSizeGB', 5),
+      backupMaxDays: c.get<number>('backup.maxAgeDays', 30),
     };
   }
 
@@ -132,6 +158,8 @@ class Guard implements vscode.Disposable, ViewModel {
     this.info.clear();
     this.prompted.clear();
     this.serverErr.clear();
+    this.backups.clear();
+    this.team.clear();
     this.scan = undefined;
     this.loadConfigs();
     this.fire();
@@ -238,7 +266,11 @@ class Guard implements vscode.Disposable, ViewModel {
   private restartPolling() {
     if (this.timer) clearInterval(this.timer);
     const s = this.settings.pollInterval;
-    if (s > 0) this.timer = setInterval(() => vscode.window.state.focused && this.checkVisible(), s * 1000);
+    if (s > 0) this.timer = setInterval(() => {
+      if (!this.settings.enabled || !this.allConfigs().length) return;
+      if (vscode.window.state.focused) this.checkVisible();
+      this.refreshTeam(true, true);
+    }, s * 1000);
     if (this.scanTimer) clearInterval(this.scanTimer);
     const m = this.settings.scanInterval;
     if (m > 0) this.scanTimer = setInterval(() => this.settings.enabled && this.allConfigs().length && this.checkAll(), m * 60000);
@@ -374,7 +406,11 @@ class Guard implements vscode.Disposable, ViewModel {
     }
 
     if (remote !== local) {
+      const overwrote = remote !== null && remote !== base;
+      const old = remote !== null ? await this.backupServerCopy(t, remote, overwrote ? 'overwritten with "Overwrite server"' : undefined) : null;
       await this.client(t.cfg).writeFile(t.remotePath, data);
+      this.backup(t, 'uploaded', data);
+      await this.recordChange(t, data, remote, old, overwrote);
       this.log(`Uploaded ${t.rel} -> ${t.remotePath}`);
       vscode.window.setStatusBarMessage(`$(cloud-upload) Uploaded ${path.basename(key)}`, 3000);
     }
@@ -402,8 +438,15 @@ class Guard implements vscode.Disposable, ViewModel {
 
   private async writeLocal(uri: vscode.Uri, t: Target, data: Buffer) {
     const key = uri.fsPath;
+    const openDoc = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === key);
+    if (openDoc?.isDirty) this.backup(t, 'local-replaced', Buffer.from(openDoc.getText(), 'utf8'), 'unsaved changes');
+    try {
+      const old = fs.readFileSync(key);
+      if (!old.equals(data)) this.backup(t, 'local-replaced', old);
+    } catch { /* new local file */ }
     await fs.promises.mkdir(path.dirname(key), { recursive: true });
     await fs.promises.writeFile(key, data);
+    this.backup(t, 'downloaded', data);
     const h = sha256(data, this.settings.ignoreLineEndings);
     await this.setBase(t, h);
     this.bypass.delete(key);
@@ -414,6 +457,299 @@ class Guard implements vscode.Disposable, ViewModel {
     }
     this.setInfo(key, { state: 'synced', local: h, remote: h, checkedAt: Date.now() });
     await this.enforce(uri, this.info.get(key)!);
+  }
+
+  // ---------------------------------------------------------------- backups
+
+  private backupRoot(): string {
+    const f = this.settings.backupFolder;
+    if (f) return f.replace(/^~(?=$|[\\/])/, os.homedir());
+    return path.join(os.homedir(), 'Documents', 'SFTP Guard Backups');
+  }
+
+  private store(cfg: SftpConfig): BackupStore {
+    let st = this.backups.get(cfg.key);
+    if (!st) {
+      const name = projectFolderName(cfg.name || `${cfg.host}${cfg.remotePath.replace(/\//g, '_')}`);
+      let user = 'unknown';
+      try { user = os.userInfo().username; } catch { /* ignore */ }
+      st = new BackupStore(path.join(this.backupRoot(), name), { user, machine: os.hostname() }, () => ({
+        maxBytes: Math.max(0, this.settings.backupMaxGB) * 1024 ** 3,
+        maxAgeMs: Math.max(0, this.settings.backupMaxDays) * 86400000,
+      }));
+      this.backups.set(cfg.key, st);
+    }
+    return st;
+  }
+
+  private backup(t: Target, action: BackupAction, data: Buffer, note?: string) {
+    if (!this.settings.backupEnabled) return;
+    try {
+      this.store(t.cfg).add(action, t.rel, data, note);
+      this.fire();
+    } catch (e: any) {
+      this.log(`Backup of ${t.rel} failed: ${e.message}`);
+    }
+  }
+
+  /** Save the server's current copy before overwriting it (skips the download if we already have it). */
+  private async backupServerCopy(t: Target, remoteHash: string, note?: string): Promise<Buffer | null> {
+    const s = this.settings;
+    if (!s.backupEnabled && !s.changelogEnabled) return null;
+    let old: Buffer | null = null;
+    try {
+      const known = !s.ignoreLineEndings ? this.store(t.cfg).list().find((e) => e.hash === remoteHash) : undefined;
+      old = known ? this.store(t.cfg).read(known) : await this.client(t.cfg).readFile(t.remotePath);
+    } catch (e: any) {
+      this.log(`Could not read server copy of ${t.rel}: ${e.message}`);
+    }
+    if (old && s.backupEnabled) this.backup(t, 'server-replaced', old, note);
+    return old;
+  }
+
+  // ---------------------------------------------------------------- team changelog
+
+  private yourName(): string {
+    const set = this.settings.yourName.trim();
+    if (set) return set;
+    if (this.nameCache === undefined) {
+      try { this.nameCache = execFileSync('git', ['config', '--global', 'user.name'], { timeout: 2000, windowsHide: true }).toString().trim(); }
+      catch { this.nameCache = ''; }
+      if (!this.nameCache) { try { this.nameCache = os.userInfo().username; } catch { this.nameCache = 'someone'; } }
+    }
+    return this.nameCache;
+  }
+
+  private changelogPath(cfg: SftpConfig): string {
+    const f = this.settings.changelogFile.trim();
+    if (f) return f.replace(/^~\//, '');
+    return `.sftp-guard/changelog-${sha256(Buffer.from(cfg.host + ':' + cfg.remotePath)).slice(0, 12)}.jsonl`;
+  }
+
+  private async recordChange(t: Target, data: Buffer, prev: string | null, old: Buffer | null, overwrote: boolean) {
+    if (!this.settings.changelogEnabled) return;
+    const e: ChangeEntry = {
+      time: Date.now(), who: this.yourName(), machine: os.hostname(),
+      action: overwrote ? 'overwrote' : 'uploaded', rel: t.rel, size: data.length,
+      hash: sha256(data), prevHash: prev,
+      ...(old || prev === null ? lineStats(old, data) : {}),
+    };
+    try {
+      await this.client(t.cfg).appendFile(this.changelogPath(t.cfg), JSON.stringify(e) + '\n');
+      const list = this.team.get(t.cfg.key) ?? [];
+      list.push(e);
+      this.team.set(t.cfg.key, list);
+      this.ctx.workspaceState.update(`teamSeen:${t.cfg.key}`, e.time);
+      this.teamProvider.refresh();
+    } catch (err: any) {
+      this.log(`Could not write team changelog: ${err.message}`);
+    }
+  }
+
+  private teamBusy = false;
+
+  /**
+   * Read the shared changelog. quick = only the last few lines (cheap, runs every
+   * poll); new uploads by others are announced and their files re-checked at once,
+   * so they get marked in the Explorer and locked if open.
+   */
+  private async refreshTeam(notify: boolean, quick = false) {
+    if (!this.settings.changelogEnabled || this.teamBusy) return;
+    this.teamBusy = true;
+    try {
+      for (const cfg of this.allConfigs()) {
+        try {
+          const got = parseChangelog(await this.client(cfg).tailFile(this.changelogPath(cfg), quick ? 30 : 500));
+          const id = (e: ChangeEntry) => `${e.time}|${e.who}|${e.machine}|${e.rel}`;
+          const prev = quick ? (this.team.get(cfg.key) ?? []) : [];
+          const have = new Set(prev.map(id));
+          const entries = prev.concat(got.filter((e) => !have.has(id(e)))).sort((x, y) => x.time - y.time).slice(-1000);
+          this.team.set(cfg.key, entries);
+
+          const seenKey = `teamSeen:${cfg.key}`;
+          const seen = this.ctx.workspaceState.get<number>(seenKey, 0);
+          const me = this.yourName(), host = os.hostname();
+          const fresh = entries.filter((e) => e.time > seen && !(e.who === me && e.machine === host));
+          if (entries.length) await this.ctx.workspaceState.update(seenKey, Math.max(seen, ...entries.map((e) => e.time)));
+          if (!seen || !fresh.length) continue; // first run: don't announce history
+
+          const files = [...new Set(fresh.map((e) => e.rel))];
+          const uris = files.map((rel) => vscode.Uri.file(path.join(cfg.contextAbs, ...rel.split('/'))));
+          // re-check now: marks them ↓ in the Explorer and locks them if they're open
+          for (const u of uris) { this.info.delete(u.fsPath); this.prompted.delete(u.fsPath); }
+          await Promise.all(uris.map((u) => this.check(u, true)));
+
+          if (!notify || !this.settings.notifyTeam) continue;
+          const people = [...new Set(fresh.map((e) => e.who))].join(', ');
+          const what = files.length === 1 ? files[0] : `${files.length} files (${files.slice(0, 3).join(', ')}${files.length > 3 ? ', …' : ''})`;
+          this.log(`Teammate upload: ${people} -> ${files.join(', ')}`);
+          this.unseen.push(...fresh);
+          this.updateTeamAlert();
+          const dirty = uris.filter((u) => vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.fsPath === u.fsPath));
+          if (dirty.length) {
+            const pick = await vscode.window.showWarningMessage(
+              `${people} just uploaded ${what}, and you have unsaved changes in ${dirty.map((u) => path.basename(u.fsPath)).join(', ')}. Don't overwrite their work: compare first.`,
+              'Compare', 'Show changes');
+            if (pick === 'Compare') await this.compare(dirty[0]);
+            else if (pick === 'Show changes') vscode.commands.executeCommand('sftpGuard.team.focus');
+          } else {
+            vscode.window.showInformationMessage(`SFTP Guard: ${people} uploaded ${what}`, 'Show changes')
+              .then((p) => p && vscode.commands.executeCommand('sftpGuard.team.focus'));
+          }
+        } catch (e: any) {
+          this.log(`Could not read team changelog: ${e.message}`);
+        }
+      }
+    } finally {
+      this.teamBusy = false;
+      this.teamProvider.refresh();
+    }
+  }
+
+  private updateTeamAlert() {
+    if (this.teamView.visible) { this.clearTeamAlert(); return; }
+    const n = this.unseen.length;
+    if (!n) { this.teamStatus.hide(); this.teamView.badge = undefined; return; }
+    const last = this.unseen[this.unseen.length - 1];
+    const others = new Set(this.unseen.map((e) => e.rel)).size - 1;
+    this.teamStatus.text = `$(bell-dot) ${last.who} uploaded ${path.posix.basename(last.rel)}${others > 0 ? ` +${others}` : ''}`;
+    this.teamStatus.tooltip = 'SFTP Guard: teammate uploads you haven\'t looked at:\n' +
+      this.unseen.slice(-10).reverse().map((e) => `• ${e.who}: ${e.rel} (${new Date(e.time).toLocaleTimeString()})`).join('\n') + '\n\nClick to see Team Changes.';
+    this.teamStatus.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+    this.teamStatus.command = 'sftpGuard.team.focus';
+    this.teamStatus.show();
+    this.teamView.badge = { value: n, tooltip: `${n} teammate upload(s) you haven't looked at` };
+  }
+
+  private clearTeamAlert() {
+    this.unseen = [];
+    this.teamStatus.hide();
+    this.teamView.badge = undefined;
+  }
+
+  teamRows(): TeamRow[] {
+    const me = this.yourName(), host = os.hostname();
+    const rows: TeamRow[] = [];
+    for (const cfg of this.allConfigs()) {
+      for (const e of this.team.get(cfg.key) ?? []) {
+        rows.push({ ...e, mine: e.who === me && e.machine === host, uri: vscode.Uri.file(path.join(cfg.contextAbs, ...e.rel.split('/'))) });
+      }
+    }
+    return rows.sort((a, b) => b.time - a.time).slice(0, 100);
+  }
+
+  private async showChangelog() {
+    await this.refreshTeam(false);
+    const all = this.allConfigs().flatMap((c) => this.team.get(c.key) ?? []);
+    const name = this.allConfigs().map((c) => c.name || c.host).join(', ');
+    const doc = await vscode.workspace.openTextDocument({ language: 'markdown', content: renderChangelog(all, name) });
+    await vscode.window.showTextDocument(doc, { preview: true });
+  }
+
+  private pruneBackups() {
+    if (!this.settings.backupEnabled) return;
+    for (const cfg of this.allConfigs()) {
+      try {
+        const r = this.store(cfg).prune();
+        if (r.removedEntries) this.log(`Backups: removed ${r.removedEntries} old version(s), freed ${(r.freedBytes / 1048576).toFixed(1)} MB`);
+      } catch (e: any) { this.log(`Backup cleanup failed: ${e.message}`); }
+    }
+  }
+
+  private findBackup(arg: any): { cfg: SftpConfig; e: BackupEntry } | undefined {
+    const id = typeof arg === 'string' ? arg : arg?.id;
+    for (const cfg of this.allConfigs()) {
+      const e = this.store(cfg).list().find((x) => x.id === id);
+      if (e) return { cfg, e };
+    }
+  }
+
+  private async compareBackup(arg: any) {
+    const f = this.findBackup(arg);
+    if (!f) return;
+    const tmp = await this.tempFile(`backup-${f.e.id}`, path.posix.basename(f.e.rel), this.store(f.cfg).read(f.e));
+    const local = vscode.Uri.file(path.join(f.cfg.contextAbs, ...f.e.rel.split('/')));
+    const when = new Date(f.e.time).toLocaleString();
+    if (fs.existsSync(local.fsPath)) {
+      await vscode.commands.executeCommand('vscode.diff', vscode.Uri.file(tmp), local, `${path.posix.basename(f.e.rel)} (backup ${when} ↔ current)`);
+    } else {
+      await vscode.window.showTextDocument(vscode.Uri.file(tmp), { preview: true });
+    }
+  }
+
+  private async restoreBackup(arg: any) {
+    const f = this.findBackup(arg);
+    if (!f) return;
+    const when = new Date(f.e.time).toLocaleString();
+    const ok = await vscode.window.showWarningMessage(
+      `Restore ${f.e.rel} to the version from ${when}?`,
+      { modal: true, detail: 'Your local file is replaced (its current content is backed up first). Nothing is uploaded until you save.' },
+      'Restore');
+    if (!ok) return;
+    const t: Target = { cfg: f.cfg, rel: f.e.rel, remotePath: remotePathFor(f.cfg, f.e.rel) };
+    const uri = vscode.Uri.file(path.join(f.cfg.contextAbs, ...f.e.rel.split('/')));
+    const data = this.store(f.cfg).read(f.e);
+    const doc = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === uri.fsPath);
+    if (doc?.isDirty) this.backup(t, 'restored-over', Buffer.from(doc.getText(), 'utf8'), 'unsaved changes');
+    try { this.backup(t, 'restored-over', fs.readFileSync(uri.fsPath)); } catch { /* file didn't exist */ }
+    await fs.promises.mkdir(path.dirname(uri.fsPath), { recursive: true });
+    await fs.promises.writeFile(uri.fsPath, data);
+    if (doc) {
+      await vscode.window.showTextDocument(doc);
+      if (doc.isDirty) await vscode.commands.executeCommand('workbench.action.files.revert');
+    } else {
+      await vscode.window.showTextDocument(uri);
+    }
+    // treat it as your own edit: allowed to save, and the save upload re-checks the server
+    this.bypass.add(uri.fsPath);
+    this.info.delete(uri.fsPath);
+    await this.check(uri, true);
+    vscode.window.showInformationMessage(`Restored ${path.posix.basename(f.e.rel)} from ${when}. Save it to upload.`);
+  }
+
+  private async browseBackups() {
+    const all: { cfg: SftpConfig; e: BackupEntry }[] = [];
+    for (const cfg of this.allConfigs()) for (const e of this.store(cfg).list()) all.push({ cfg, e });
+    if (!all.length) { vscode.window.showInformationMessage('No backups yet. Versions are saved whenever a file is uploaded or replaced.'); return; }
+    all.sort((a, b) => b.e.time - a.e.time);
+    const pick = await vscode.window.showQuickPick(all.map((x) => ({
+      label: `${ACTION_ICON[x.e.action]} ${x.e.rel}`,
+      description: `${ACTION_LABEL[x.e.action]} · ${new Date(x.e.time).toLocaleString()}`,
+      detail: `${x.e.user}@${x.e.machine} · ${fmtSize(x.e.size)}${x.e.note ? ' · ' + x.e.note : ''}`,
+      id: x.e.id,
+    })), { title: `${all.length} backed-up versions (newest first)`, matchOnDescription: true, matchOnDetail: true });
+    if (!pick) return;
+    const act = await vscode.window.showQuickPick(['$(diff) Compare with current file', '$(discard) Restore this version'], { title: pick.label });
+    if (act?.includes('Compare')) await this.compareBackup(pick.id);
+    else if (act?.includes('Restore')) await this.restoreBackup(pick.id);
+  }
+
+  private async openBackupFolder() {
+    const root = this.backupRoot();
+    await fs.promises.mkdir(root, { recursive: true });
+    await vscode.env.openExternal(vscode.Uri.file(root));
+  }
+
+  history(): HistoryRow[] {
+    const rows: HistoryRow[] = [];
+    for (const cfg of this.allConfigs()) {
+      for (const e of this.store(cfg).list()) rows.push({ id: e.id, rel: e.rel, action: e.action, time: e.time, who: `${e.user}@${e.machine}`, size: e.size, note: e.note });
+    }
+    return rows.sort((a, b) => b.time - a.time).slice(0, 50);
+  }
+
+  backupUsage() {
+    let bytes = 0;
+    for (const cfg of this.allConfigs()) { try { bytes += this.store(cfg).diskUsage(); } catch { /* ignore */ } }
+    return { bytes, maxGB: this.settings.backupMaxGB, maxDays: this.settings.backupMaxDays, enabled: this.settings.backupEnabled };
+  }
+
+  private async tempFile(tag: string, name: string, data: Buffer): Promise<string> {
+    const dir = path.join(os.tmpdir(), 'sftp-guard', tag);
+    await fs.promises.mkdir(dir, { recursive: true });
+    const p = path.join(dir, name);
+    await fs.promises.writeFile(p, data);
+    return p;
   }
 
   private async compare(uri: vscode.Uri) {
@@ -461,6 +797,13 @@ class Guard implements vscode.Disposable, ViewModel {
     reg('sftpGuard.downloadGroup', (n: any) => this.bulkDownload(this.rowsOf(n)).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
     reg('sftpGuard.uploadGroup', (n: any) => this.bulkUpload(this.rowsOf(n)).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
     reg('sftpGuard.reconnect', () => { this.creds.clear(); this.reload(); });
+    const safe = (fn: (a: any) => Promise<any>) => (a: any) => fn(a).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`));
+    reg('sftpGuard.backup.compare', safe((a) => this.compareBackup(a)));
+    reg('sftpGuard.backup.restore', safe((a) => this.restoreBackup(a)));
+    reg('sftpGuard.backup.browse', safe(() => this.browseBackups()));
+    reg('sftpGuard.backup.openFolder', safe(() => this.openBackupFolder()));
+    reg('sftpGuard.team.refresh', safe(() => this.refreshTeam(false)));
+    reg('sftpGuard.team.showChangelog', safe(() => this.showChangelog()));
   }
 
   private async showActions(uri: vscode.Uri) {
@@ -524,6 +867,8 @@ class Guard implements vscode.Disposable, ViewModel {
     });
 
     this.scan = { rows, total, at: Date.now() };
+    this.pruneBackups();
+    this.refreshTeam(true);
     this.log(`Check all: ${total} files, ${rows.length} out of sync`);
     for (const r of rows) this.log(`  ${r.state.padEnd(15)} ${r.t.rel}`);
     this.checkVisible();
@@ -567,6 +912,7 @@ class Guard implements vscode.Disposable, ViewModel {
     this.view.badge = n ? { value: n, tooltip: `${n} file(s) out of sync with the server` } : undefined;
     this.changed.fire();
     this.deco.refresh();
+    this.backupProvider?.refresh();
   }
 
   /** Freshest known state of a file: a single-file check beats the last full scan. */
@@ -629,6 +975,10 @@ class Guard implements vscode.Disposable, ViewModel {
       if (i >= 0) {
         if (fi.state === 'synced') this.scan.rows.splice(i, 1);
         else this.scan.rows[i].state = fi.state;
+      } else if (fi.state !== 'synced') {
+        const uri = vscode.Uri.file(key);
+        const t = this.target(uri);
+        if (t) this.scan.rows.push({ t, state: fi.state, rel: t.rel, uri });
       }
     }
     this.fire();
@@ -686,4 +1036,17 @@ function labelFor(fi: FileInfo): string {
 
 function short(h: string | null | undefined) {
   return h ? h.slice(0, 8) : String(h);
+}
+
+const ACTION_LABEL: Record<BackupAction, string> = {
+  'uploaded': 'Uploaded', 'downloaded': 'Downloaded', 'server-replaced': 'Server copy before overwrite',
+  'local-replaced': 'Local copy before download', 'restored-over': 'Local copy before restore',
+};
+const ACTION_ICON: Record<BackupAction, string> = {
+  'uploaded': '$(cloud-upload)', 'downloaded': '$(cloud-download)', 'server-replaced': '$(server)',
+  'local-replaced': '$(file)', 'restored-over': '$(history)',
+};
+
+function fmtSize(n: number): string {
+  return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
 }

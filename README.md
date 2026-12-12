@@ -13,12 +13,14 @@ It works next to the **SFTP** extension and reads the same `.vscode/sftp.json`, 
 - **Guards every save.** Before uploading, it re-checks the server. If someone uploaded in the meantime, you get **Overwrite server / Compare / Don't upload**. Your save stays on disk either way.
 - **Re-checks open files** every 20 seconds and when VS Code regains focus, so you notice your teammate's upload while you have the file open.
 - **Checks the whole project** on both sides when VS Code opens it and every 10 minutes after that. This is one command on the server.
-- **SFTP Guard panel** in the Activity Bar (the shield icon, next to Source Control). It shows:
-  - your server and whether it's connected
-  - your open files with their state
-  - everything that differs, grouped into **Conflicts**, **Changed on Server**, and **Not Uploaded**
-
-  Each file has inline **Compare / Download / Upload** buttons. The groups have **Download all** (only files you didn't change) and **Upload all** (only files the server didn't change). A badge on the icon counts the files that need attention, and the ⟳ button re-checks everything.
+- **SFTP Guard panel** in the Activity Bar (the shield icon, next to Source Control). It has three sections:
+  - **Sync Status**: one summary line ("4 files need attention" or "All 240 files in sync"), then the files that differ, grouped into **Both changed**, **Teammate changed**, **Different** (no record of which is newer), and **Your changes**.
+    - Click a file to compare it with the server.
+    - Each file has inline **Compare / Download / Upload** buttons.
+    - **Teammate changed** has a **Download all** button, and **Your changes** has an **Upload all** button. Both only move files that are safe to move.
+    - A badge on the icon counts files that need attention, and ⟳ re-checks everything.
+  - **Team Changes**: who uploaded what and when, with +/− line counts, shared by both of you. **Show Changelog** opens the full history grouped by day.
+  - **Backups**: recent saved versions. Click one to compare it with the current file, or restore it.
 - **Explorer marks**, like Git's. A folder that contains an out-of-sync file gets a dot.
 
   | Mark | Meaning |
@@ -29,6 +31,37 @@ It works next to the **SFTP** extension and reads the same `.vscode/sftp.json`, 
   | **↑** green | your change, not uploaded yet |
   | **+** green | new file, not on the server yet |
 - **Status bar** shows the active file's state. Click it for actions.
+- **You find out when your teammate uploads.** The shared changelog is read every 20 seconds. When they upload:
+  - a popup says who uploaded which files
+  - a yellow status bar alert ("🔔 Ahmed uploaded about.php") stays until you click it
+  - the files get **↓** in your Explorer
+  - any of them you have open locks right away
+  - if you have unsaved edits in one of them, the popup is a warning with a **Compare** button
+
+## Team changelog
+
+Every upload made through SFTP Guard adds one line to a shared log on the server: who, which file, when, and how many lines were added or removed.
+
+- The log lives in the SSH user's home folder (`~/.sftp-guard/`), never inside the website, so it can't be opened from the web.
+- If you both log in with the **same** SSH user, it's shared automatically.
+- If you use **different** SSH users, set `sftpGuard.changelog.remoteFile` on both machines to the same file that both users can write to, for example `/srv/shared/sftp-guard-changelog.jsonl`.
+- Your name comes from `sftpGuard.yourName`. If that's empty, your Git `user.name` is used, then your Windows user name. Set it if you both have the same Windows user name.
+- Only uploads made through SFTP Guard are logged. Uploads made through the SFTP extension's own commands, or another tool, are still caught by the hash checks, but they don't appear in the changelog.
+
+## Backups
+
+A copy of every version is kept on **your** computer, never on the server:
+
+- the server's old version, just before an upload replaces it
+- your old local version, plus any unsaved edits, just before a download or restore replaces it
+- every version you upload or download
+
+So if anyone overwrites anything, including with "Edit anyway", the old copy can be recovered from **Backups** in the panel, or with **SFTP Guard: Search All Backups**.
+
+- **Where:** `Documents\SFTP Guard Backups\<project>` (setting `sftpGuard.backup.folder`). Inside are `log.jsonl` (one readable line per saved version: time, action, file, user, machine) and `objects/` (compressed contents).
+- **Limits:** up to **5 GB** and **30 days** by default, whichever comes first. The oldest versions are removed first.
+- **Space:** identical content is stored once and compressed, so 5 GB holds a lot of code.
+- **Restore** puts the old version in your local file and backs up what was there first. Nothing is uploaded until you save, and that save goes through the normal server check.
 
 | Status | Meaning | Editing |
 |---|---|---|
@@ -72,6 +105,14 @@ Everything else in the SFTP extension (download, upload folder, remote explorer,
 | `sftpGuard.scanInterval` | `10` | Minutes between automatic full checks. `0` turns this off. |
 | `sftpGuard.explorerBadges` | `true` | Show ↓ ! ? ↑ + marks in the Explorer and on tabs |
 | `sftpGuard.scanPrune` | `[".git","node_modules"]` | Folder names skipped by *Check All Files* |
+| `sftpGuard.yourName` | `""` | Your name in the team changelog. Empty means your Git name, then your Windows user. |
+| `sftpGuard.changelog.enabled` | `true` | Record uploads in the shared changelog on the server |
+| `sftpGuard.changelog.remoteFile` | `""` | Changelog path on the server. Empty means `~/.sftp-guard/changelog-<project>.jsonl`. |
+| `sftpGuard.changelog.notify` | `true` | Show a popup when a teammate uploads |
+| `sftpGuard.backup.enabled` | `true` | Keep local backups of every version |
+| `sftpGuard.backup.folder` | `""` | Backup location. Empty means `Documents\SFTP Guard Backups`. |
+| `sftpGuard.backup.maxSizeGB` | `5` | Size limit per project. `0` means no size limit. |
+| `sftpGuard.backup.maxAgeDays` | `30` | Age limit. `0` means keep until the size limit is reached. |
 | `sftpGuard.profile` | `""` | Which `profiles` entry to use. Empty means `defaultProfile`. |
 
 The guard also follows the `ignore` and `ignoreFile` settings in sftp.json.

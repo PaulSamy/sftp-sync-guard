@@ -180,6 +180,22 @@ export class RemoteClient {
     await new Promise<void>((resolve, reject) => s.writeFile(remotePath, data, (e) => (e ? reject(e) : resolve())));
   }
 
+  /** Append text to a file (path relative to the SSH home, or absolute), creating folders. */
+  async appendFile(p: string, text: string): Promise<void> {
+    const s = await this.sftp();
+    await this.mkdirp(s, path.posix.dirname(p));
+    await new Promise<void>((resolve, reject) => s.appendFile(p, text, (e) => (e ? reject(e) : resolve())));
+  }
+
+  /** Last N lines of a text file ('' if it doesn't exist). Uses tail when possible. */
+  async tailFile(p: string, lines: number): Promise<string> {
+    const r = await this.exec(`f=${shQuote(p)}; [ -f "$f" ] && tail -n ${lines | 0} "$f" || true`).catch(() => undefined);
+    if (r && r.code === 0) return r.stdout;
+    const buf = await this.readFile(p);
+    if (!buf) return '';
+    return buf.toString('utf8').split('\n').slice(-lines - 1).join('\n');
+  }
+
   private async mkdirp(s: SFTPWrapper, dir: string): Promise<void> {
     const exists = await new Promise<boolean>((res) => s.stat(dir, (e) => res(!e)));
     if (exists || dir === '/' || dir === '.') return;
