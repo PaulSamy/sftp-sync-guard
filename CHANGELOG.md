@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1
+
+- **Download all / Upload all on "Different" and "Both changed".** These groups had no group buttons, so files with no sync record (common the first time) had to be synced one by one. Both buttons now appear there, with one confirmation for the whole group. Every replaced copy is backed up first.
+- Removed a stray upload icon that showed on group and summary rows and did nothing there.
+- Progress page: the glow around the ring is no longer cut off, the auto-close countdown is a bar draining across the Close button instead of text, and tiny transfers show bytes (27 B) instead of 0.0 KB.
+
 ## 0.5.0
 
 - **Animated progress page.** Download all, Upload all, Check All and Deep Check now open a progress page in the editor. It shows files moving between the server and this PC, a progress ring, file count, MB transferred, speed and time left. It turns into a green checkmark when done and closes after 3 seconds; move the mouse over it to keep it open. Settings: `sftpGuard.progressPage` (on/off) and `sftpGuard.progressAutoCloseSeconds` (0 keeps it open).

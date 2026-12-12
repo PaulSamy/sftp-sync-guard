@@ -830,8 +830,8 @@ class Guard implements vscode.Disposable, ViewModel {
     reg('sftpGuard.allowEditing', withUri((u) => this.allowEditing(u)));
     reg('sftpGuard.showActions', withUri((u) => this.showActions(u)));
     reg('sftpGuard.checkAll', () => vscode.commands.executeCommand('sftpGuard.status.focus').then(() => this.checkAll(true)));
-    reg('sftpGuard.downloadGroup', (n: any) => this.bulkDownload(this.rowsOf(n)).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
-    reg('sftpGuard.uploadGroup', (n: any) => this.bulkUpload(this.rowsOf(n)).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
+    reg('sftpGuard.downloadGroup', (n: any) => this.groupAction(n, 'download').catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
+    reg('sftpGuard.uploadGroup', (n: any) => this.groupAction(n, 'upload').catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
     reg('sftpGuard.reconnect', () => { this.creds.clear(); this.reload(); });
     const safe = (fn: (a: any) => Promise<any>) => (a: any) => fn(a).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`));
     reg('sftpGuard.backup.compare', safe((a) => this.compareBackup(a)));
@@ -966,6 +966,34 @@ class Guard implements vscode.Disposable, ViewModel {
     this.checkVisible();
   }
 
+  /**
+   * Download/Upload a whole group. For "Different" and "Both changed" nobody knows which copy is
+   * newer, so ask once for the whole group (both sides are backed up before anything is replaced).
+   */
+  private async groupAction(node: any, dir: 'download' | 'upload') {
+    const rows = this.rowsOf(node);
+    if (!rows.length) return;
+    const risky = node?.id === 'unknown' || node?.id === 'conflicts';
+    if (risky) {
+      const n = rows.length, files = `${n} file${n === 1 ? '' : 's'}`;
+      const why = node.id === 'conflicts'
+        ? 'These files were changed both by you and on the server.'
+        : "These files are different from the server, and SFTP Guard has no record of which copy is newer (this is normal the first time it runs).";
+      const what = dir === 'download'
+        ? 'Your local copies will be replaced with the server versions.'
+        : "The server copies will be replaced with yours, including your teammate's changes if they made any.";
+      const GO = dir === 'download' ? `Download ${files}` : `Upload ${files}`;
+      const pick = await vscode.window.showWarningMessage(
+        dir === 'download' ? `Download ${files} from the server?` : `Upload ${files} to the server?`,
+        { modal: true, detail: `${why}\n\n${what}\n\nEvery replaced copy is saved first, so you can restore it from Backups.\n\nNot sure? Click a file in the list to compare it first.` },
+        GO,
+      );
+      if (pick !== GO) return;
+    }
+    if (dir === 'download') await this.bulkDownload(rows);
+    else await this.bulkUpload(rows, risky);
+  }
+
   private rowsOf(node: any): Row[] {
     const want = new Set(groupRows(node).map((r) => r.uri.fsPath));
     return (this.scan?.rows ?? []).filter((r) => want.has(r.uri.fsPath));
@@ -1037,7 +1065,7 @@ class Guard implements vscode.Disposable, ViewModel {
     else vscode.window.showInformationMessage(`Downloaded ${n} file(s) from the server.`);
   }
 
-  private async bulkUpload(rows: { t: Target; uri: vscode.Uri }[]) {
+  private async bulkUpload(rows: { t: Target; uri: vscode.Uri }[], force = false) {
     const n = rows.length;
     const page = this.settings.progressPage && n > 1
       ? SyncProgress.start({ mode: 'upload', title: `Uploading ${n} files to the server`, subtitle: this.projectLabel(), total: n }) : undefined;
@@ -1046,7 +1074,7 @@ class Guard implements vscode.Disposable, ViewModel {
         for (const r of rows) {
           prog.report({ message: r.t.rel });
           page?.phase(r.t.rel, false);
-          await this.guardedUpload(r.uri, r.t);
+          await this.guardedUpload(r.uri, r.t, force);
           let size = 0;
           try { size = fs.statSync(r.uri.fsPath).size; } catch { /* gone */ }
           page?.step(r.t.rel, size);

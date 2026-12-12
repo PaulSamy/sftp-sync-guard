@@ -437,18 +437,18 @@
         },
         {
           "command": "sftpGuard.forceUpload",
-          "when": "view == sftpGuard.status && viewItem =~ /onLocal/ && viewItem !~ /^file onServer onLocal$/",
+          "when": "view == sftpGuard.status && viewItem =~ /^file .*onLocal/ && viewItem != 'file onServer onLocal'",
           "group": "inline@3"
         },
         {
           "command": "sftpGuard.downloadGroup",
-          "when": "view == sftpGuard.status && viewItem == group-incoming",
-          "group": "inline"
+          "when": "view == sftpGuard.status && viewItem =~ /^group-(incoming|unknown|conflicts)$/",
+          "group": "inline@1"
         },
         {
           "command": "sftpGuard.uploadGroup",
-          "when": "view == sftpGuard.status && viewItem == group-outgoing",
-          "group": "inline"
+          "when": "view == sftpGuard.status && viewItem =~ /^group-(outgoing|unknown|conflicts)$/",
+          "group": "inline@2"
         },
         {
           "command": "sftpGuard.reconnect",

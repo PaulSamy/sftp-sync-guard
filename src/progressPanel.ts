@@ -113,19 +113,20 @@ function html(nonce: string): string {
 
   /* ring */
   .ring { position: relative; width: 148px; height: 148px; margin: 0 auto 22px; }
-  .ring svg { width: 100%; height: 100%; transform: rotate(-90deg); }
+  /* the svg is padded 25px on every side (viewBox -20..140) so the glow can fade out instead of being clipped */
+  .ring > svg { position: absolute; left: -25px; top: -25px; width: calc(100% + 50px); height: calc(100% + 50px); overflow: visible; transform: rotate(-90deg); }
   .ring circle { fill: none; stroke-width: 9; }
   .ring .bg { stroke: var(--line); }
-  .ring .fg { stroke: var(--accent); stroke-linecap: round; transition: stroke-dashoffset .35s ease, stroke .4s; filter: drop-shadow(0 0 4px var(--accent)); }
-  .indet .ring svg { animation: spin 1.1s linear infinite; }
+  .ring .fg { stroke: var(--accent); stroke-linecap: round; transition: stroke-dashoffset .35s ease, stroke .4s; filter: drop-shadow(0 0 5px var(--accent)); }
+  .indet .ring > svg { animation: spin 1.1s linear infinite; }
   .indet .ring .fg { stroke-dashoffset: 300 !important; }
   @keyframes spin { to { transform: rotate(270deg); } }
   .pct { position: absolute; inset: 0; display: grid; place-items: center; font-size: 2.1rem; font-weight: 600; font-variant-numeric: tabular-nums; }
   .check-mark { position: absolute; inset: 0; display: none; place-items: center; }
-  .check-mark svg { width: 64px; height: 64px; transform: none; stroke: var(--ok); stroke-width: 6; fill: none; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 60; stroke-dashoffset: 60; }
+  .check-mark svg { width: 64px; height: 64px; overflow: visible; stroke: var(--ok); stroke-width: 6; fill: none; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 60; stroke-dashoffset: 60; }
   .finished.ok .pct { display: none; } .finished.ok .check-mark { display: grid; }
   .finished.ok .check-mark svg { animation: draw .55s .1s ease forwards; }
-  .finished.ok .ring .fg { stroke: var(--ok); filter: drop-shadow(0 0 6px var(--ok)); }
+  .finished.ok .ring .fg { stroke: var(--ok); filter: drop-shadow(0 0 4px var(--ok)) drop-shadow(0 0 12px var(--ok)); }
   .finished.bad .ring .fg { stroke: var(--bad); }
   @keyframes draw { to { stroke-dashoffset: 0; } }
   .finished.ok .ring { animation: pop .5s ease; }
@@ -137,7 +138,12 @@ function html(nonce: string): string {
   .summary { margin-top: 18px; font-size: 1rem; min-height: 1.4em; }
   .finished.bad .summary { color: var(--bad); }
   .foot { margin-top: 16px; color: var(--muted); font-size: .8rem; min-height: 1.2em; }
-  button { margin-top: 14px; background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: 0; padding: 6px 16px; border-radius: 4px; cursor: pointer; font: inherit; display: none; }
+  button { position: relative; overflow: hidden; margin-top: 14px; background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: 0; padding: 6px 22px; border-radius: 4px; cursor: pointer; font: inherit; display: none; }
+  /* auto-close countdown: a bar that drains across the Close button */
+  .drain { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: currentColor; opacity: 0; transform-origin: left; pointer-events: none; }
+  .closing .drain { opacity: .75; animation: drain var(--close-ms, 3000ms) linear forwards; }
+  .kept .drain { opacity: 0; transition: opacity .3s; }
+  @keyframes drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
   button:hover { background: var(--vscode-button-hoverBackground); }
   .finished button { display: inline-block; }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } .pkt { opacity: .8; left: 45%; } }
@@ -150,7 +156,7 @@ function html(nonce: string): string {
     <div class="track"><div class="pkt"></div><div class="pkt"></div><div class="pkt"></div><div class="pkt"></div><div class="pkt"></div></div>
     <div class="node" id="nPc"><svg viewBox="0 0 48 48"><rect x="8" y="10" width="32" height="21" rx="2.5"/><path d="M4 37h40M18 31l-1 6M30 31l1 6"/></svg>This PC</div>
   </div>
-  <div class="ring"><svg viewBox="0 0 120 120"><circle class="bg" cx="60" cy="60" r="50"/><circle class="fg" id="fg" cx="60" cy="60" r="50" stroke-dasharray="314.16" stroke-dashoffset="314.16"/></svg>
+  <div class="ring"><svg viewBox="-20 -20 160 160"><circle class="bg" cx="60" cy="60" r="50"/><circle class="fg" id="fg" cx="60" cy="60" r="50" stroke-dasharray="314.16" stroke-dashoffset="314.16"/></svg>
     <div class="pct" id="pct">0%</div>
     <div class="check-mark"><svg viewBox="0 0 64 64"><path d="M16 33l11 11 22-24"/></svg></div>
   </div>
@@ -163,14 +169,14 @@ function html(nonce: string): string {
   <div class="file" id="file">Connecting…</div>
   <div class="summary" id="summary"></div>
   <div class="foot" id="foot"></div>
-  <button id="close">Close</button>
+  <button id="close">Close<span class="drain" id="drain"></span></button>
 </div>
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
   const $ = (id) => document.getElementById(id);
   const root = $('root'), fg = $('fg'), C = 314.16;
-  let shown = 0, target = 0, timer;
-  const mb = (b) => b < 1048576 ? (b / 1024).toFixed(b < 10240 ? 1 : 0) + ' KB' : (b / 1048576).toFixed(1) + ' MB';
+  let shown = 0, target = 0, closing = false;
+  const mb = (b) => b < 1024 ? Math.round(b) + ' B' : b < 1048576 ? (b / 1024).toFixed(b < 10240 ? 1 : 0) + ' KB' : (b / 1048576).toFixed(1) + ' MB';
   const dur = (ms) => { const s = Math.round(ms / 1000); return s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s'; };
   function animate() {            // smooth count-up of the percentage
     shown += (target - shown) * 0.18;
@@ -181,7 +187,7 @@ function html(nonce: string): string {
   }
   window.addEventListener('message', ({ data: m }) => {
     if (m.type === 'start') {
-      clearInterval(timer);
+      closing = false;
       root.className = 'wrap ' + (m.mode === 'download' ? 'down' : m.mode === 'upload' ? 'up' : 'check') + (m.total ? '' : ' indet');
       $('title').textContent = m.title; $('sub').textContent = m.subtitle;
       $('nServer').querySelector('svg').classList.toggle('glow', m.mode === 'download');
@@ -205,13 +211,20 @@ function html(nonce: string): string {
       $('sEta').textContent = dur(m.elapsed).replace(' s', ' s') ; $('sEta').nextElementSibling.textContent = 'took';
       $('summary').textContent = m.summary; $('file').textContent = m.ok ? 'All done.' : 'Stopped.';
       if (m.autoClose > 0) {
-        let n = m.autoClose;
-        const tick = () => { $('foot').textContent = 'Closing in ' + n + ' s…'; if (n-- <= 0) vscode.postMessage({ type: 'close' }); };
-        tick(); timer = setInterval(tick, 1000);
+        const btn = $('close');
+        btn.style.setProperty('--close-ms', (m.autoClose * 1000) + 'ms');
+        btn.title = 'Closes automatically. Move the mouse to keep it open.';
+        btn.classList.remove('kept'); btn.classList.add('closing'); closing = true;
       }
     }
   });
   $('close').onclick = () => vscode.postMessage({ type: 'close' });
-  document.addEventListener('mousemove', () => { if (timer) { clearInterval(timer); timer = undefined; $('foot').textContent = ''; } }, { once: false });
+  $('drain').addEventListener('animationend', () => { if (closing) vscode.postMessage({ type: 'close' }); });
+  // moving the mouse over the page keeps it open: the bar fades out
+  document.addEventListener('mousemove', () => {
+    if (!closing) return;
+    closing = false;
+    const btn = $('close'); btn.classList.remove('closing'); btn.classList.add('kept'); btn.title = '';
+  });
 </script></body></html>`;
 }
