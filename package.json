@@ -539,7 +539,7 @@
     "compile": "tsc -p .",
     "watch": "tsc -w -p .",
     "package": "vsce package",
-    "test": "npm run compile && node test/backup.js && node test/run.js && node test/fastscan.js && node test/ignore.js",
+    "test": "npm run compile && node test/backup.js && node test/run.js && node test/fastscan.js && node test/ignore.js && node test/notes.js",
     "release": "npm version patch -m \"Release v%s\" && git push --follow-tags",
     "release:minor": "npm version minor -m \"Release v%s\" && git push --follow-tags"
   },

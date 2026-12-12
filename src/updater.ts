@@ -6,6 +6,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { isNewer } from './core/version';
 import { fetchFollow } from './core/http';
+import { UpdatePanel } from './updatePanel';
 
 const TOKEN_KEY = 'sftpGuard.githubToken';
 const LAST_CHECK = 'sftpGuard.lastUpdateCheck';
@@ -73,31 +74,36 @@ export class Updater {
     }
     if (!manual && this.ctx.globalState.get(SKIPPED) === latest) return;
 
-    const INSTALL = 'Install update', NOTES = 'Release notes', SKIP = 'Skip this version';
-    const pick = await vscode.window.showInformationMessage(`SFTP Guard v${latest} is available (you have v${this.current}).`, INSTALL, NOTES, SKIP);
-    if (pick === NOTES) { vscode.env.openExternal(vscode.Uri.parse(rel.html_url)); return; }
-    if (pick === SKIP) { await this.ctx.globalState.update(SKIPPED, latest); return; }
-    if (pick === INSTALL) await this.install(rel, latest);
+    // The whole flow (what's new → install → progress → reload) happens on one page in the editor.
+    let busy = false;
+    const page = UpdatePanel.show({ current: this.current, latest, notes: rel.body ?? '' }, async (choice) => {
+      if (choice === 'notes') vscode.env.openExternal(vscode.Uri.parse(rel.html_url));
+      else if (choice === 'skip') await this.ctx.globalState.update(SKIPPED, latest);
+      else if (choice === 'reload') vscode.commands.executeCommand('workbench.action.reloadWindow');
+      else if (choice === 'later') page.dispose();
+      else if (choice === 'install' && !busy) {
+        busy = true;
+        try { await this.install(rel, latest, page); } finally { busy = false; }
+      }
+    });
   }
 
-  private async install(rel: Release, version: string) {
+  private async install(rel: Release, version: string, page: UpdatePanel) {
     const asset = rel.assets.find((a) => a.name.endsWith('.vsix'));
-    if (!asset) { vscode.window.showErrorMessage('SFTP Guard: that release has no .vsix attached.'); return; }
+    if (!asset) { page.failed('That release has no .vsix file attached. Try again in a few minutes, the release may still be building.'); return; }
     try {
-      await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Updating SFTP Guard to v${version}` }, async () => {
-        const data = await this.get(asset.url, 'application/octet-stream');
-        const file = path.join(os.tmpdir(), asset.name);
-        await fs.promises.writeFile(file, data);
-        await vscode.commands.executeCommand('workbench.extensions.installExtension', vscode.Uri.file(file));
-      });
+      page.phase(`Downloading v${version}…`);
+      const data = await this.get(asset.url, 'application/octet-stream');
+      const file = path.join(os.tmpdir(), asset.name);
+      await fs.promises.writeFile(file, data);
+      page.phase('Installing…');
+      await vscode.commands.executeCommand('workbench.extensions.installExtension', vscode.Uri.file(file));
     } catch (e: any) {
-      vscode.window.showErrorMessage(`SFTP Guard update failed: ${e.message}`);
+      this.log(`Update failed: ${e.message}`);
+      page.failed(`Error: ${e.message}`);
       return;
     }
-    const RELOAD = 'Reload now';
-    if (await vscode.window.showInformationMessage(`SFTP Guard v${version} installed.`, RELOAD) === RELOAD) {
-      vscode.commands.executeCommand('workbench.action.reloadWindow');
-    }
+    page.installed(version);
   }
 
   private async get(url: string, accept: string): Promise<Buffer> {

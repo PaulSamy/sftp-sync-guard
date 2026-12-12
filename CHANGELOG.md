@@ -2,6 +2,7 @@
 
 ## 0.5.2
 
+- **Updates open as a page in the editor.** It shows what's new, then Install update, Later, Skip this version and Open on GitHub. After you click Install, the same page shows the download and install progress, then a checkmark and **Reload now**. If something fails, the error stays on the page with **Try again**.
 - Checks for updates every time VS Code starts, not only when 6 hours have passed since the last check. While VS Code stays open it still re-checks every 6 hours.
 
 ## 0.5.1

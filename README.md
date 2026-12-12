@@ -187,7 +187,7 @@ The log is in **Output → SFTP Guard**.
 
 ## Updates
 
-The extension checks this repo's latest GitHub Release every time VS Code starts, then every 6 hours while it stays open. When there's a newer version, you get **Install update / Release notes / Skip this version**. Install downloads the `.vsix`, installs it, and offers to reload VS Code.
+The extension checks this repo's latest GitHub Release every time VS Code starts, then every 6 hours while it stays open. When there's a newer version, a page opens in the editor with what's new and **Install update / Later / Skip this version / Open on GitHub**. Install downloads the `.vsix`, installs it with progress on the same page, then offers **Reload now**.
 
 - Check right away: **SFTP Guard: Check for Updates**.
 - **Private repo:** each person runs **SFTP Guard: Set GitHub Token** once and pastes a fine-grained token with *Contents: read* on this repo. The token is kept in VS Code's secret storage and is only sent to `api.github.com`.
