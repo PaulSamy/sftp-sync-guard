@@ -94,15 +94,19 @@ export async function fastScan(opts: {
   client: RemoteClient; remoteRoot: string; localRoot: string;
   pruneNames: string[]; pruneDirs: string[]; isIgnored: (rel: string) => boolean;
   cache: ScanCache; deep: boolean;
+  onPhase?: (text: string) => void;
+  onLocalHashed?: (rel: string, bytes: number, done: number, total: number) => void;
 }): Promise<{ remote: Map<string, string>; local: Map<string, string>; remoteStats: ScanStats; localStats: ScanStats } | undefined> {
   const { client, cache } = opts;
 
   // ---- server
   let t0 = Date.now();
+  opts.onPhase?.('Listing files on the server…');
   const rlist = await remoteList(client, opts.remoteRoot, opts.pruneNames, opts.pruneDirs);
   if (!rlist) return undefined;
   const rkeep = [...rlist].filter(([rel]) => !opts.isIgnored(rel));
   const rneed = rkeep.filter(([rel, sig]) => opts.deep || cache.remote[rel]?.[0] !== sig).map(([rel]) => rel);
+  opts.onPhase?.(rneed.length ? `Hashing ${rneed.length} new or changed file${rneed.length === 1 ? '' : 's'} on the server…` : `Server: ${rkeep.length} files, nothing changed`);
   const rhashed = await remoteHashMany(client, opts.remoteRoot, rneed);
   if (!rhashed) return undefined;
   const remote = new Map<string, string>();
@@ -117,6 +121,7 @@ export async function fastScan(opts: {
 
   // ---- local
   t0 = Date.now();
+  opts.onPhase?.('Listing files on this PC…');
   const llist = await localList(opts.localRoot, opts.pruneNames, opts.isIgnored);
   const local = new Map<string, string>();
   const newLocal: HashCache = {};
@@ -131,8 +136,10 @@ export async function fastScan(opts: {
   for (let i = 0; i < todo.length; i += 16) {
     await Promise.all(todo.slice(i, i + 16).map(async ([rel, v]) => {
       try {
-        const h = sha256(await fs.promises.readFile(v.abs));
+        const buf = await fs.promises.readFile(v.abs);
+        const h = sha256(buf);
         local.set(rel, h); newLocal[rel] = [v.sig, h]; lhashed++;
+        opts.onLocalHashed?.(rel, buf.length, lhashed, todo.length);
       } catch { /* vanished */ }
     }));
   }

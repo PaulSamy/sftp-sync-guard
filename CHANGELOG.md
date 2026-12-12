@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- **Animated progress page.** Download all, Upload all, Check All and Deep Check now open a progress page in the editor. It shows files moving between the server and this PC, a progress ring, file count, MB transferred, speed and time left. It turns into a green checkmark when done and closes after 3 seconds; move the mouse over it to keep it open. Settings: `sftpGuard.progressPage` (on/off) and `sftpGuard.progressAutoCloseSeconds` (0 keeps it open).
+- **Ignore whole file types.** Right-click a file → **SFTP Guard: Ignore This File Type** ignores every file with that extension, such as all `.sql` or `.md` files, in every folder. Or use **Manage Ignored Files** → **Add a file type…**. Like other ignored files, they are not checked and not uploaded.
+
 ## 0.4.1
 
 - **Ignore now skips checking and uploading.** Right-click → **SFTP Guard: Ignore** works for folders like logs and gallery and for files like config.php. Ignored files and folders show ⊘. The separate "Never Upload" option is merged into it, and anything already on that list is treated as ignored. **Upload Once** pushes an ignored file deliberately.

@@ -160,6 +160,10 @@
         "command": "sftpGuard.uploadOnce",
         "title": "Upload Once (Ignored File)",
         "category": "SFTP Guard"
+      },
+      {
+        "command": "sftpGuard.ignoreExtension",
+        "title": "SFTP Guard: Ignore This File Type"
       }
     ],
     "configuration": {
@@ -276,7 +280,7 @@
             "type": "string"
           },
           "default": [],
-          "markdownDescription": "Folders and files SFTP Guard skips completely: **not checked and not uploaded**. Saves there stay on your computer. Paths are relative to the project, e.g. `logs/`, `public/gallery/` or `config.php`, and wildcards like `*.log` work too. Empty by default. Tip: right-click in the Explorer → **SFTP Guard: Ignore**. To push an ignored file deliberately, use **SFTP Guard: Upload Once**."
+          "markdownDescription": "Folders and files SFTP Guard skips completely: **not checked and not uploaded**. Saves there stay on your computer. Paths are relative to the project, e.g. `logs/`, `public/gallery/` or `config.php`, and whole file types like `*.sql` or `*.md`. Empty by default. Tip: right-click in the Explorer → **SFTP Guard: Ignore**, or on a file → **SFTP Guard: Ignore This File Type**. To push an ignored file deliberately, use **SFTP Guard: Upload Once**."
         },
         "sftpGuard.deepCheckHours": {
           "type": "number",
@@ -297,6 +301,17 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "Also ignore files matched by `.gitignore` (in any folder of the project): not checked and not uploaded by SFTP Guard."
+        },
+        "sftpGuard.progressPage": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the animated progress page in the editor when downloading or uploading several files, and when you run Check All / Deep Check yourself."
+        },
+        "sftpGuard.progressAutoCloseSeconds": {
+          "type": "number",
+          "default": 3,
+          "minimum": 0,
+          "description": "Close the progress page this many seconds after it finishes successfully (0 = keep it open). Moving the mouse over it keeps it open."
         }
       }
     },
@@ -501,12 +516,21 @@
         {
           "command": "sftpGuard.ignorePath",
           "when": "false"
+        },
+        {
+          "command": "sftpGuard.ignoreExtension",
+          "when": "false"
         }
       ],
       "explorer/context": [
         {
           "command": "sftpGuard.ignorePath",
           "group": "7_modification@9"
+        },
+        {
+          "command": "sftpGuard.ignoreExtension",
+          "group": "7_modification@10",
+          "when": "!explorerResourceIsFolder && resourceExtname"
         }
       ]
     }
@@ -515,7 +539,7 @@
     "compile": "tsc -p .",
     "watch": "tsc -w -p .",
     "package": "vsce package",
-    "test": "npm run compile && node test/backup.js && node test/run.js && node test/fastscan.js",
+    "test": "npm run compile && node test/backup.js && node test/run.js && node test/fastscan.js && node test/ignore.js",
     "release": "npm version patch -m \"Release v%s\" && git push --follow-tags",
     "release:minor": "npm version minor -m \"Release v%s\" && git push --follow-tags"
   },

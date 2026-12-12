@@ -69,6 +69,7 @@ As a safety net, everything is re-hashed once a day (`sftpGuard.deepCheckHours`)
 Use it for folders like `logs/` and `gallery/`, and for files like `config.php` or `.env` that must not overwrite the live site. The list starts empty: only what you add is ignored.
 
 - **Add:** right-click files or folders in the normal Explorer and choose **SFTP Guard: Ignore**. You can select several first.
+- **Whole file types:** right-click a file such as `schema.sql` and choose **SFTP Guard: Ignore This File Type** to ignore every `.sql` file in the project. You can also use **Manage Ignored Files** → **Add a file type…** and type `.sql .md`.
 - **Review or remove:** in the panel, open **…** and choose **Manage Ignored Files**. Untick entries to remove them, or add paths by hand.
 - **By hand:** the setting `sftpGuard.ignore` takes paths relative to the project, e.g. `logs/`, `config.php` or `*.log`.
 - **Visible:** ignored files and folders show a ⊘ in the Explorer.
@@ -143,6 +144,8 @@ Open them with the ⚙ button at the top of the SFTP Guard panel, or with Ctrl+,
 | `sftpGuard.ignoreLineEndings` | `false` | Treat CRLF and LF as equal. Only needed if one side converts line endings. |
 | `sftpGuard.scanOnStartup` | `true` | Check all files when the project opens |
 | `sftpGuard.scanInterval` | `10` | Minutes between automatic full checks. `0` turns this off. |
+| `sftpGuard.progressPage` | `true` | Show the animated progress page for Download all, Upload all, Check All and Deep Check |
+| `sftpGuard.progressAutoCloseSeconds` | `3` | Close the progress page this many seconds after it finishes. `0` keeps it open. |
 | `sftpGuard.explorerBadges` | `true` | Show ↓ ! ? ↑ + marks in the Explorer and on tabs |
 | `sftpGuard.scanPrune` | `[".git","node_modules"]` | Folder names skipped by *Check All Files* |
 | `sftpGuard.yourName` | `""` | Your name in the team changelog. Empty means your Git name, then your Windows user. |
