@@ -7,7 +7,7 @@ export type ProgressMode = 'download' | 'upload' | 'check';
 
 export class SyncProgress {
   private static current?: SyncProgress;
-  private panel: vscode.WebviewPanel;
+  private panel?: vscode.WebviewPanel;
   private done = 0;
   private total = 0;
   private bytes = 0;
@@ -15,32 +15,69 @@ export class SyncProgress {
   private lastPost = 0;
   private pending?: NodeJS.Timeout;
   private file = '';
-  private closed = false;
+  private phaseMsg?: any;
+  private doneMsg?: any;
+  /** Set when a newer operation took over the page: this one must not post to it any more. */
+  private detached = false;
+  private startMsg: any;
 
   static start(opts: { mode: ProgressMode; title: string; subtitle?: string; total?: number }): SyncProgress {
     const prev = SyncProgress.current;
-    const p = new SyncProgress(opts, prev?.closed === false ? prev.panel : undefined);
+    const reuse = prev && !prev.detached ? prev.panel : undefined;
+    if (prev) prev.detached = true;
+    const p = new SyncProgress(opts, reuse);
     SyncProgress.current = p;
     return p;
   }
 
-  private constructor(private opts: { mode: ProgressMode; title: string; subtitle?: string; total?: number }, reuse?: vscode.WebviewPanel) {
+  /** Bring the running operation's page back, reopening it if it was closed. False if nothing is running. */
+  static revealCurrent(): boolean {
+    const c = SyncProgress.current;
+    if (!c || c.detached || c.doneMsg) return false;
+    c.reveal();
+    return true;
+  }
+
+  private constructor(opts: { mode: ProgressMode; title: string; subtitle?: string; total?: number }, reuse?: vscode.WebviewPanel) {
     this.total = opts.total ?? 0;
+    this.startMsg = { type: 'start', mode: opts.mode, title: opts.title, subtitle: opts.subtitle ?? '', total: this.total };
     if (reuse) {
       this.panel = reuse;
-      this.panel.reveal(undefined, true);
+      this.listen(reuse);
+      reuse.reveal(undefined, true);
     } else {
-      this.panel = vscode.window.createWebviewPanel('sftpGuard.progress', 'SFTP Guard', { viewColumn: vscode.ViewColumn.Active, preserveFocus: true }, { enableScripts: true });
-      this.panel.webview.html = html(crypto.randomBytes(16).toString('base64'));
-      this.panel.webview.onDidReceiveMessage((m) => { if (m?.type === 'close') this.panel.dispose(); });
+      this.openPanel();
     }
-    this.panel.onDidDispose(() => { this.closed = true; });
-    this.post({ type: 'start', mode: opts.mode, title: opts.title, subtitle: opts.subtitle ?? '', total: this.total });
+    this.post(this.startMsg);
+  }
+
+  private openPanel() {
+    const panel = vscode.window.createWebviewPanel('sftpGuard.progress', 'SFTP Guard', { viewColumn: vscode.ViewColumn.Active, preserveFocus: true }, { enableScripts: true });
+    panel.webview.html = html(crypto.randomBytes(16).toString('base64'));
+    panel.webview.onDidReceiveMessage((m) => { if (m?.type === 'close') panel.dispose(); });
+    this.panel = panel;
+    this.listen(panel);
+  }
+
+  private listen(panel: vscode.WebviewPanel) {
+    panel.onDidDispose(() => { if (this.panel === panel) this.panel = undefined; });
+  }
+
+  private reveal() {
+    if (this.panel) { this.panel.reveal(undefined, true); return; }
+    // The page was closed while the work kept running: rebuild it at the current state.
+    this.openPanel();
+    this.post(this.startMsg);
+    if (this.phaseMsg) this.post(this.phaseMsg);
+    this.sendProgress();
   }
 
   setTotal(n: number) { this.total = n; this.flush(); }
 
-  phase(text: string, indeterminate = true) { this.post({ type: 'phase', text, indeterminate }); }
+  phase(text: string, indeterminate = true) {
+    this.phaseMsg = { type: 'phase', text, indeterminate };
+    this.post(this.phaseMsg);
+  }
 
   /** One file finished (bytes moved, if any). */
   step(file: string, bytes = 0) {
@@ -66,11 +103,12 @@ export class SyncProgress {
     if (this.pending) { clearTimeout(this.pending); this.pending = undefined; }
     this.sendProgress();
     const autoClose = vscode.workspace.getConfiguration('sftpGuard').get<number>('progressAutoCloseSeconds', 3);
-    this.post({ type: 'done', ok, summary, elapsed: Date.now() - this.started, autoClose: ok ? autoClose : 0 });
+    this.doneMsg = { type: 'done', ok, summary, elapsed: Date.now() - this.started, autoClose: ok ? autoClose : 0 };
+    this.post(this.doneMsg);
   }
 
   private post(m: any) {
-    if (!this.closed) this.panel.webview.postMessage(m);
+    if (!this.detached && this.panel) this.panel.webview.postMessage(m);
   }
 }
 

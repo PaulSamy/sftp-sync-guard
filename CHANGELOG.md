@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.3
+
+- **Syncs can no longer run twice or clash.** Only one Download all / Upload all runs at a time. Clicking again, even after closing its progress tab, brings back the running one's page instead of starting a second copy.
+- Every transfer of the same file waits its turn: a save-upload, Sync, Upload, Restore or Upload Once of a file that is being downloaded or uploaded runs after it, never at the same time. Different files still transfer in parallel.
+- Check All waits until a running sync finishes, so it never compares half-written files. Open files that are being transferred are skipped by the 20-second re-check.
+- Only one update install runs at a time.
+
 ## 0.5.2
 
 - **Updates open as a page in the editor.** It shows what's new, then Install update, Later, Skip this version and Open on GitHub. After you click Install, the same page shows the download and install progress, then a checkmark and **Reload now**. If something fails, the error stays on the page with **Try again**.

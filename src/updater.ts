@@ -16,6 +16,8 @@ const EVERY = 6 * 60 * 60 * 1000; // check for a new version every 6 hours
 interface Release { tag_name: string; name: string; html_url: string; body?: string; assets: { name: string; url: string }[]; }
 
 export class Updater {
+  /** True while an update is downloading/installing: never run two installs at once. */
+  private installing = false;
   constructor(private ctx: vscode.ExtensionContext, private log: (m: string) => void) {}
 
   get current(): string { return this.ctx.extension.packageJSON.version; }
@@ -75,15 +77,15 @@ export class Updater {
     if (!manual && this.ctx.globalState.get(SKIPPED) === latest) return;
 
     // The whole flow (what's new → install → progress → reload) happens on one page in the editor.
-    let busy = false;
+    if (this.installing) return; // an install is already running; don't replace its page
     const page = UpdatePanel.show({ current: this.current, latest, notes: rel.body ?? '' }, async (choice) => {
       if (choice === 'notes') vscode.env.openExternal(vscode.Uri.parse(rel.html_url));
       else if (choice === 'skip') await this.ctx.globalState.update(SKIPPED, latest);
       else if (choice === 'reload') vscode.commands.executeCommand('workbench.action.reloadWindow');
       else if (choice === 'later') page.dispose();
-      else if (choice === 'install' && !busy) {
-        busy = true;
-        try { await this.install(rel, latest, page); } finally { busy = false; }
+      else if (choice === 'install' && !this.installing) {
+        this.installing = true;
+        try { await this.install(rel, latest, page); } finally { this.installing = false; }
       }
     });
   }

@@ -9,6 +9,7 @@ import { SftpConfig, parseSftpJson, configForFile, relPath, isIgnored, remotePat
 import { RemoteClient, Credentials, hashLocalTree } from './core/remote';
 import { Updater } from './updater';
 import { SyncProgress } from './progressPanel';
+import { KeyedQueue } from './core/queue';
 import { ChangeEntry, parseChangelog, lineStats, renderChangelog } from './core/changelog';
 import { TeamChangesProvider, BackupsProvider, TeamRow, HistoryRow } from './panels';
 import { execFileSync } from 'child_process';
@@ -58,7 +59,10 @@ class Guard implements vscode.Disposable, ViewModel {
   private bypass = new Set<string>();      // files the user chose to edit/overwrite anyway
   private readonlySet = new Set<string>(); // files we made read-only
   private prompted = new Map<string, string>();
-  private saveLocks = new Map<string, Promise<void>>();
+  /** Per-file queue: uploads and downloads of the same file never overlap. */
+  private fileQueue = new KeyedQueue();
+  /** The one Download all / Upload all allowed to run at a time. */
+  private bulk?: { label: string; done: Promise<void> };
   private suppressSave = new Set<string>();
   private disposables: vscode.Disposable[] = [];
   private timer?: NodeJS.Timeout;
@@ -286,6 +290,7 @@ class Guard implements vscode.Disposable, ViewModel {
     for (const e of vscode.window.visibleTextEditors) {
       if (seen.has(e.document.uri.fsPath)) continue;
       seen.add(e.document.uri.fsPath);
+      if (this.fileQueue.busy(e.document.uri.fsPath)) continue; // being transferred right now
       this.check(e.document.uri, true);
     }
   }
@@ -399,12 +404,18 @@ class Guard implements vscode.Disposable, ViewModel {
     if (this.suppressSave.has(key)) return;
     const t = this.target(doc.uri);
     if (!t) { this.plainUpload(doc.uri); return; }
-    const prev = this.saveLocks.get(key) ?? Promise.resolve();
-    const next = prev.then(() => this.guardedUpload(doc.uri, t)).catch((e) => {
+    this.fileLock(key, () => this.guardedUpload(doc.uri, t)).catch((e) => {
       this.log(`Upload of ${t.rel} failed: ${e.message}`);
       vscode.window.showErrorMessage(`SFTP Guard: upload of ${t.rel} failed: ${e.message}`);
     });
-    this.saveLocks.set(key, next);
+  }
+
+  /**
+   * Run `fn` once every earlier transfer of the same file has finished. Callers lock;
+   * guardedUpload / writeLocal themselves don't, so nothing waits on itself.
+   */
+  private fileLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    return this.fileQueue.run(key, fn);
   }
 
   private async guardedUpload(uri: vscode.Uri, t: Target, force = false) {
@@ -457,9 +468,12 @@ class Guard implements vscode.Disposable, ViewModel {
       const ok = await vscode.window.showWarningMessage(`Discard your unsaved changes to ${path.basename(uri.fsPath)} and load the server version?`, { modal: true }, 'Discard and sync');
       if (!ok) return;
     }
-    const data = await this.client(t.cfg).readFile(t.remotePath);
-    if (data === null) { vscode.window.showWarningMessage(`${t.rel} does not exist on the server.`); return; }
-    await this.writeLocal(uri, t, data);
+    const found = await this.fileLock(uri.fsPath, async () => {
+      const data = await this.client(t.cfg).readFile(t.remotePath);
+      if (data !== null) await this.writeLocal(uri, t, data);
+      return data !== null;
+    });
+    if (!found) { vscode.window.showWarningMessage(`${t.rel} does not exist on the server.`); return; }
     vscode.window.setStatusBarMessage(`$(cloud-download) Synced ${path.basename(uri.fsPath)} from server`, 3000);
   }
 
@@ -717,10 +731,12 @@ class Guard implements vscode.Disposable, ViewModel {
     const uri = vscode.Uri.file(path.join(f.cfg.contextAbs, ...f.e.rel.split('/')));
     const data = this.store(f.cfg).read(f.e);
     const doc = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === uri.fsPath);
-    if (doc?.isDirty) this.backup(t, 'restored-over', Buffer.from(doc.getText(), 'utf8'), 'unsaved changes');
-    try { this.backup(t, 'restored-over', fs.readFileSync(uri.fsPath)); } catch { /* file didn't exist */ }
-    await fs.promises.mkdir(path.dirname(uri.fsPath), { recursive: true });
-    await fs.promises.writeFile(uri.fsPath, data);
+    await this.fileLock(uri.fsPath, async () => {
+      if (doc?.isDirty) this.backup(t, 'restored-over', Buffer.from(doc.getText(), 'utf8'), 'unsaved changes');
+      try { this.backup(t, 'restored-over', fs.readFileSync(uri.fsPath)); } catch { /* file didn't exist */ }
+      await fs.promises.mkdir(path.dirname(uri.fsPath), { recursive: true });
+      await fs.promises.writeFile(uri.fsPath, data);
+    });
     if (doc) {
       await vscode.window.showTextDocument(doc);
       if (doc.isDirty) await vscode.commands.executeCommand('workbench.action.files.revert');
@@ -799,7 +815,7 @@ class Guard implements vscode.Disposable, ViewModel {
       this.suppressSave.add(uri.fsPath);
       try { await doc.save(); } finally { this.suppressSave.delete(uri.fsPath); }
     }
-    await this.guardedUpload(uri, t, true);
+    await this.fileLock(uri.fsPath, () => this.guardedUpload(uri, t, true));
   }
 
   private registerCommands() {
@@ -875,6 +891,12 @@ class Guard implements vscode.Disposable, ViewModel {
 
   private checkAll(manual = false, deep = false): Promise<void> {
     if (this.scanning) return this.scanning;
+    if (this.bulk) {
+      // Don't compare files while they are being replaced: check once the sync is done.
+      if (manual) vscode.window.setStatusBarMessage(`$(sync~spin) SFTP Guard will check all files when it finishes ${this.bulk.label}`, 5000);
+      this.scanning = this.bulk.done.then(() => { this.scanning = undefined; return this.checkAll(manual, deep); });
+      return this.scanning;
+    }
     const prog = manual && this.settings.progressPage && this.allConfigs().length
       ? SyncProgress.start({ mode: 'check', title: deep ? 'Deep check: re-hashing every file' : 'Checking all files', subtitle: this.projectLabel() })
       : undefined;
@@ -971,6 +993,7 @@ class Guard implements vscode.Disposable, ViewModel {
    * newer, so ask once for the whole group (both sides are backed up before anything is replaced).
    */
   private async groupAction(node: any, dir: 'download' | 'upload') {
+    if (this.bulk) { this.showBulkBusy(); return; }
     const rows = this.rowsOf(node);
     if (!rows.length) return;
     const risky = node?.id === 'unknown' || node?.id === 'conflicts';
@@ -990,8 +1013,21 @@ class Guard implements vscode.Disposable, ViewModel {
       );
       if (pick !== GO) return;
     }
-    if (dir === 'download') await this.bulkDownload(rows);
-    else await this.bulkUpload(rows, risky);
+    if (this.bulk) { this.showBulkBusy(); return; } // another one started while the question was open
+    const n = rows.length;
+    const run = dir === 'download' ? this.bulkDownload(rows) : this.bulkUpload(rows, risky);
+    this.bulk = { label: `${dir === 'download' ? 'downloading' : 'uploading'} ${n} file${n === 1 ? '' : 's'}`, done: run.then(() => undefined, () => undefined) };
+    try { await run; } finally { this.bulk = undefined; }
+  }
+
+  /** A sync is already running: show it instead of starting a second one. */
+  private showBulkBusy() {
+    if (!this.bulk) return;
+    if (SyncProgress.revealCurrent()) {
+      vscode.window.setStatusBarMessage(`$(sync~spin) SFTP Guard is already ${this.bulk.label}`, 4000);
+      return;
+    }
+    vscode.window.showInformationMessage(`SFTP Guard is already ${this.bulk.label}. Wait for it to finish before starting another sync.`);
   }
 
   private rowsOf(node: any): Row[] {
@@ -1052,9 +1088,12 @@ class Guard implements vscode.Disposable, ViewModel {
         for (const r of rows) {
           prog.report({ message: r.t.rel });
           page?.phase(r.t.rel, false);
-          const data = await this.client(r.t.cfg).readFile(r.t.remotePath);
-          if (data) await this.writeLocal(r.uri, r.t, data);
-          page?.step(r.t.rel, data?.length ?? 0);
+          const size = await this.fileLock(r.uri.fsPath, async () => {
+            const data = await this.client(r.t.cfg).readFile(r.t.remotePath);
+            if (data) await this.writeLocal(r.uri, r.t, data);
+            return data?.length ?? 0;
+          });
+          page?.step(r.t.rel, size);
         }
       });
     } catch (e: any) {
@@ -1074,7 +1113,7 @@ class Guard implements vscode.Disposable, ViewModel {
         for (const r of rows) {
           prog.report({ message: r.t.rel });
           page?.phase(r.t.rel, false);
-          await this.guardedUpload(r.uri, r.t, force);
+          await this.fileLock(r.uri.fsPath, () => this.guardedUpload(r.uri, r.t, force));
           let size = 0;
           try { size = fs.statSync(r.uri.fsPath).size; } catch { /* gone */ }
           page?.step(r.t.rel, size);
@@ -1159,12 +1198,14 @@ class Guard implements vscode.Disposable, ViewModel {
     }, 'Upload Once');
     if (ok !== 'Upload Once') return;
     const t: Target = { cfg, rel, remotePath: remotePathFor(cfg, rel) };
-    const data = fs.readFileSync(uri.fsPath);
-    const remote = await this.client(cfg).hashFile(t.remotePath, false);
-    const old = remote !== null ? await this.backupServerCopy(t, remote, 'protected file, uploaded once') : null;
-    await this.client(cfg).writeFile(t.remotePath, data);
-    this.backup(t, 'uploaded', data, 'protected file, uploaded once');
-    await this.recordChange(t, data, remote, old, false);
+    await this.fileLock(uri.fsPath, async () => {
+      const data = fs.readFileSync(uri.fsPath);
+      const remote = await this.client(cfg).hashFile(t.remotePath, false);
+      const old = remote !== null ? await this.backupServerCopy(t, remote, 'protected file, uploaded once') : null;
+      await this.client(cfg).writeFile(t.remotePath, data);
+      this.backup(t, 'uploaded', data, 'protected file, uploaded once');
+      await this.recordChange(t, data, remote, old, false);
+    });
     vscode.window.showInformationMessage(`Uploaded ${rel} once. It stays ignored for future saves.`);
   }
 
