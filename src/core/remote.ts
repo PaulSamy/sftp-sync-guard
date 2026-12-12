@@ -86,7 +86,8 @@ export class RemoteClient {
   }
 
   /** Run a shell command; returns undefined if this account can't exec. */
-  async exec(cmd: string): Promise<{ code: number; stdout: string; stderr: string } | undefined> {
+  /** Run a shell command. `onData` sees stdout as it arrives (for live progress). */
+  async exec(cmd: string, onData?: (chunk: Buffer) => void, signal?: AbortSignal): Promise<{ code: number; stdout: string; stderr: string } | undefined> {
     if (this.canExec === false) return undefined;
     const c = await this.connect();
     try {
@@ -94,9 +95,14 @@ export class RemoteClient {
         c.exec(cmd, (err, stream) => {
           if (err) return reject(err);
           let out = '', errOut = '';
-          stream.on('data', (d: Buffer) => (out += d.toString('utf8')));
+          const chunks: Buffer[] = [];
+          const abort = () => { try { stream.signal?.('TERM'); } catch { /* not supported */ } stream.close(); reject(new Error('Stopped')); };
+          if (signal?.aborted) return abort();
+          signal?.addEventListener('abort', abort, { once: true });
+          stream.on('data', (d: Buffer) => { chunks.push(d); onData?.(d); });
           stream.stderr.on('data', (d: Buffer) => (errOut += d.toString('utf8')));
-          stream.on('close', (code: number) => resolve({ code: code ?? 0, stdout: out, stderr: errOut }));
+          // decode once at the end, so a multi-byte character split across chunks stays intact
+          stream.on('close', (code: number) => resolve({ code: code ?? 0, stdout: (out = Buffer.concat(chunks).toString('utf8')), stderr: errOut }));
         });
       });
       return r;
@@ -111,7 +117,7 @@ export class RemoteClient {
   }
 
   /** Run a command with data on its stdin (e.g. a NUL-separated file list). */
-  async execInput(cmd: string, input: Buffer): Promise<{ code: number; stdout: string; stderr: string } | undefined> {
+  async execInput(cmd: string, input: Buffer, signal?: AbortSignal): Promise<{ code: number; stdout: string; stderr: string } | undefined> {
     if (this.canExec === false) return undefined;
     const c = await this.connect();
     return new Promise((resolve, reject) => {
@@ -119,6 +125,9 @@ export class RemoteClient {
         if (err) return reject(err);
         const out: Buffer[] = [];
         let errOut = '';
+        const abort = () => { try { stream.signal?.('TERM'); } catch { /* not supported */ } stream.close(); reject(new Error('Stopped')); };
+        if (signal?.aborted) return abort();
+        signal?.addEventListener('abort', abort, { once: true });
         stream.on('data', (d: Buffer) => out.push(d));
         stream.stderr.on('data', (d: Buffer) => (errOut += d.toString('utf8')));
         stream.on('close', (code: number) => resolve({ code: code ?? 0, stdout: Buffer.concat(out).toString('utf8'), stderr: errOut }));

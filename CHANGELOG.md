@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.6 (not released yet)
+
+- **Check progress counts the listing too.** Both sides are listed at the same time, measured against the file counts from the previous check, so the ring moves during the part that takes most of the time on big projects. The first check ever shows a live "N found" count. The page now shows how many files were compared instead of "0 files".
+- **Stop button** on the progress page for checks, downloads and uploads, plus the command **SFTP Guard: Stop Check / Download / Upload**. Transfers stop between files, so nothing is left half-written. A stopped check changes nothing.
+- **Parallel transfers.** Download all / Upload all move several files at once, each over its own connection with the same login (`sftpGuard.parallelConnections`, default 4). During a full check the server hashes several batches at once. One failed file no longer stops the rest.
+- **Time left** is based on the speed over the last few seconds and shows hours (e.g. "1 h 05 min") instead of "647 min".
+
 ## 0.5.5
 
 - **Checking all files shows real progress.** It first lists both sides (quick, no contents read), works out exactly which files need hashing and how big they are, then hashes the server side and this PC at the same time in batches. The ring moves by size up to 100%, and the page shows files done of the total and MB checked of the total. Before, it sat at 0% until done.

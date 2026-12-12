@@ -14,7 +14,7 @@ import { KeyedQueue } from './core/queue';
 import { ChangeEntry, parseChangelog, lineStats, renderChangelog } from './core/changelog';
 import { TeamChangesProvider, BackupsProvider, TeamRow, HistoryRow } from './panels';
 import { execFileSync } from 'child_process';
-import { fastScan, loadCache, saveCache, ScanCache } from './core/fastscan';
+import { fastScan, loadCache, saveCache, ScanCache, ScanProgress } from './core/fastscan';
 import { BackupStore, BackupAction, BackupEntry, projectFolderName } from './core/backup';
 import { GuardDecorations, GuardTreeProvider, ViewModel, ViewRow, ViewServer, groupRows, uriFromArg } from './view';
 import { SyncState, classify, isBlocking, uploadIsSafe, sha256, STATE_LABEL } from './core/state';
@@ -30,10 +30,14 @@ interface FileInfo {
   error?: string;
 }
 
-interface Target { cfg: SftpConfig; rel: string; remotePath: string; }
+interface Target {
+  cfg: SftpConfig; rel: string; remotePath: string;
+  /** Connection to use (a pooled one during parallel transfers); default: the server's main connection. */
+  via?: RemoteClient;
+}
 type Row = { t: Target; state: SyncState; uri: vscode.Uri; rel: string; size?: number };
 /** A running check's progress page (may be attached later) and what it knows so far. */
-type ScanPage = { p?: SyncProgress; scope?: { files: number; bytes: number }; done?: { files: number; bytes: number; rel: string } };
+type ScanPage = { p?: SyncProgress; last?: ScanProgress; stop?: AbortController };
 
 let guard: Guard | undefined;
 
@@ -66,6 +70,9 @@ class Guard implements vscode.Disposable, ViewModel {
   private fileQueue = new KeyedQueue();
   /** The one Download all / Upload all allowed to run at a time. */
   private bulk?: { label: string; done: Promise<void> };
+  /** Stop handles for the running bulk transfer and full check ("SFTP Guard: Stop"). */
+  private bulkStop?: AbortController;
+  private scanStop?: AbortController;
   private suppressSave = new Set<string>();
   private disposables: vscode.Disposable[] = [];
   private timer?: NodeJS.Timeout;
@@ -157,6 +164,7 @@ class Guard implements vscode.Disposable, ViewModel {
       respectGitignore: c.get<boolean>('respectGitignore', true),
       deepCheckHours: c.get<number>('deepCheckHours', 24),
       progressPage: c.get<boolean>('progressPage', true),
+      parallelConnections: Math.min(8, Math.max(1, c.get<number>('parallelConnections', 4))),
       backupEnabled: c.get<boolean>('backup.enabled', true),
       changelogEnabled: c.get<boolean>('changelog.enabled', true),
       changelogFile: c.get<string>('changelog.remoteFile', ''),
@@ -213,6 +221,28 @@ class Guard implements vscode.Disposable, ViewModel {
     const rel = relPath(cfg, uri.fsPath);
     if (isIgnored(cfg, rel)) return;
     return { cfg, rel, remotePath: remotePathFor(cfg, rel) };
+  }
+
+  /** The connection a transfer should use. */
+  private rc(t: Target): RemoteClient { return t.via ?? this.client(t.cfg); }
+
+  /**
+   * Connection number `w` for parallel transfers: 0 is the main one, the others are extra
+   * connections with the same login (no new password prompt). If the server refuses an extra
+   * connection, that worker shares the main one.
+   */
+  private async pooled(cfg: SftpConfig, w: number, pools: Map<string, RemoteClient[]>): Promise<RemoteClient> {
+    let list = pools.get(cfg.key);
+    if (!list) pools.set(cfg.key, (list = [this.client(cfg)]));
+    if (w === 0) return list[0];
+    if (!list[w]) {
+      const c = new RemoteClient(cfg, () => this.askCreds(cfg), (m) => this.log(m));
+      try { await c.connect(); list[w] = c; } catch (e: any) {
+        this.log(`Extra connection ${w + 1} refused (${e.message}); sharing the main one.`);
+        list[w] = list[0];
+      }
+    }
+    return list[w];
   }
 
   private client(cfg: SftpConfig): RemoteClient {
@@ -429,7 +459,7 @@ class Guard implements vscode.Disposable, ViewModel {
     const data = fs.readFileSync(key);
     const local = sha256(data, ile);
     this.setInfo(key, { state: 'checking', checkedAt: 0 });
-    const remote = await this.client(t.cfg).hashFile(t.remotePath, ile);
+    const remote = await this.rc(t).hashFile(t.remotePath, ile);
     const base = this.getBase(t);
 
     if (!force && !this.bypass.has(key) && !uploadIsSafe(local, remote, base)) {
@@ -451,7 +481,7 @@ class Guard implements vscode.Disposable, ViewModel {
     if (remote !== local) {
       const overwrote = remote !== null && remote !== base;
       const old = remote !== null ? await this.backupServerCopy(t, remote, overwrote ? 'overwritten with "Overwrite server"' : undefined) : null;
-      await this.client(t.cfg).writeFile(t.remotePath, data);
+      await this.rc(t).writeFile(t.remotePath, data);
       this.backup(t, 'uploaded', data);
       await this.recordChange(t, data, remote, old, overwrote);
       this.log(`Uploaded ${t.rel} -> ${t.remotePath}`);
@@ -545,7 +575,7 @@ class Guard implements vscode.Disposable, ViewModel {
     let old: Buffer | null = null;
     try {
       const known = !s.ignoreLineEndings ? this.store(t.cfg).list().find((e) => e.hash === remoteHash) : undefined;
-      old = known ? this.store(t.cfg).read(known) : await this.client(t.cfg).readFile(t.remotePath);
+      old = known ? this.store(t.cfg).read(known) : await this.rc(t).readFile(t.remotePath);
     } catch (e: any) {
       this.log(`Could not read server copy of ${t.rel}: ${e.message}`);
     }
@@ -868,6 +898,11 @@ class Guard implements vscode.Disposable, ViewModel {
     });
     reg('sftpGuard.deepCheck', () => vscode.commands.executeCommand('sftpGuard.status.focus').then(() => this.checkAll(true, true)));
     reg('sftpGuard.manageIgnored', safe(() => this.manageIgnored()));
+    reg('sftpGuard.stop', () => {
+      if (SyncProgress.stopCurrent()) return;
+      if (this.bulkStop || this.scanStop) { this.bulkStop?.abort(); this.scanStop?.abort(); return; }
+      vscode.window.setStatusBarMessage('SFTP Guard: nothing is running', 3000);
+    });
     reg('sftpGuard.ignoreExtension', (u?: vscode.Uri, sel?: vscode.Uri[]) => this.ignoreExtensions(u, sel).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
     reg('sftpGuard.setName', safe(async () => {
       const cur = this.yourName();
@@ -905,8 +940,8 @@ class Guard implements vscode.Disposable, ViewModel {
       if (showPage && this.scanPage && !this.scanPage.p && this.settings.progressPage) {
         const h = this.scanPage, p = (h.p = this.openCheckPage(deep));
         // catch the new page up with what the running check already knows
-        if (h.scope) p.setScope(h.scope.files, h.scope.bytes);
-        if (h.done) p.setDone(h.done.files, h.done.bytes, h.done.rel);
+        if (h.last) p.setScan(h.last);
+        p.onStop(() => h.stop?.abort());
       }
       else if (showPage) SyncProgress.revealCurrent();
       return this.scanning;
@@ -919,8 +954,11 @@ class Guard implements vscode.Disposable, ViewModel {
     }
     const holder: ScanPage = {
       p: showPage && this.settings.progressPage && this.allConfigs().length ? this.openCheckPage(deep) : undefined,
+      stop: new AbortController(),
     };
+    holder.p?.onStop(() => holder.stop?.abort());
     this.scanPage = holder;
+    this.scanStop = holder.stop;
     this.scanning = this.runScan(deep, holder)
       .then(() => {
         const prog = holder.p;
@@ -929,11 +967,20 @@ class Guard implements vscode.Disposable, ViewModel {
         prog.finish(n ? `${n} of ${this.scan.total} files differ from the server. See the SFTP Guard panel.` : `All ${this.scan.total} files match the server.`);
       })
       .catch((e) => {
+        if (holder.stop?.signal.aborted) {
+          this.log('Check all stopped.');
+          holder.p?.finish('Check stopped. Nothing was changed; the panel still shows the previous result.', false);
+          return;
+        }
         this.log(`Check all failed: ${e.message}`);
         if (manual) vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`);
         holder.p?.finish(`Check failed: ${e.message}`, false);
       })
-      .finally(() => { this.scanning = undefined; this.scanPage = undefined; this.fire(); });
+      .finally(() => {
+        this.scanning = undefined; this.scanPage = undefined;
+        if (this.scanStop === holder.stop) this.scanStop = undefined;
+        this.fire();
+      });
     this.fire();
     return this.scanning;
   }
@@ -958,9 +1005,9 @@ class Guard implements vscode.Disposable, ViewModel {
         client: this.client(cfg), remoteRoot: cfg.remotePath, localRoot: cfg.contextAbs,
         pruneNames: s.scanPrune, pruneDirs: cfg.ignoredDirs, isIgnored: ign, cache, deep,
         // page.p is read each time: a page can be attached after the check started.
-        onPhase: (t) => page.p?.phase(t, !page.scope), // spinner until the scope is known, then a real percentage
-        onScope: (files, bytes) => { page.scope = { files, bytes }; page.p?.setScope(files, bytes); },
-        onProgress: (done, bytes, rel) => { page.done = { files: done, bytes, rel }; page.p?.setDone(done, bytes, rel); },
+        onProgress: (p) => { page.last = p; page.p?.setScan(p); },
+        signal: page.stop?.signal,
+        parallel: s.parallelConnections,
       });
       if (r) {
         try { saveCache(this.cacheFile(cfg), cache); } catch (e: any) { this.log(`Could not save scan cache: ${e.message}`); }
@@ -1135,53 +1182,73 @@ class Guard implements vscode.Disposable, ViewModel {
     return this.scan?.rows.find((r) => r.uri.fsPath === fsPath)?.state;
   }
 
-  private async bulkDownload(rows: { t: Target; uri: vscode.Uri }[], totalBytes = 0) {
-    const n = rows.length;
-    const size = totalBytes > 0 ? ` (${formatSize(totalBytes)})` : '';
-    const page = this.settings.progressPage && n > 1
-      ? SyncProgress.start({ mode: 'download', title: `Downloading ${n} files${size} from the server`, subtitle: this.projectLabel(), total: n, totalBytes }) : undefined;
-    try {
-      await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'SFTP Guard: downloading' }, async (prog) => {
-        for (const r of rows) {
-          prog.report({ message: r.t.rel });
-          page?.phase(r.t.rel, false);
-          const size = await this.fileLock(r.uri.fsPath, async () => {
-            const data = await this.client(r.t.cfg).readFile(r.t.remotePath);
-            if (data) await this.writeLocal(r.uri, r.t, data);
-            return data?.length ?? 0;
-          });
-          page?.step(r.t.rel, size);
-        }
-      });
-    } catch (e: any) {
-      page?.finish(`Download stopped: ${e.message}`, false);
-      throw e;
-    }
-    if (page) page.finish(`Downloaded ${n} file${n === 1 ? '' : 's'} from the server.`);
-    else vscode.window.showInformationMessage(`Downloaded ${n} file(s) from the server.`);
+  private bulkDownload(rows: Row[], totalBytes = 0) {
+    return this.runBulk('download', rows, totalBytes, async (r, via) => {
+      const data = await via.readFile(r.t.remotePath);
+      if (data) await this.writeLocal(r.uri, r.t, data);
+      return data?.length ?? 0;
+    });
   }
 
-  private async bulkUpload(rows: { t: Target; uri: vscode.Uri }[], force = false) {
-    const n = rows.length;
+  private bulkUpload(rows: Row[], force = false) {
+    let bytes = 0;
+    for (const r of rows) { try { bytes += fs.statSync(r.uri.fsPath).size; } catch { /* gone */ } }
+    return this.runBulk('upload', rows, bytes, async (r, via) => {
+      await this.guardedUpload(r.uri, { ...r.t, via }, force);
+      try { return fs.statSync(r.uri.fsPath).size; } catch { return 0; }
+    });
+  }
+
+  /**
+   * Download/upload many files: several at a time, each worker on its own connection, with a
+   * Stop button. One failed file doesn't stop the rest; Stop lets files already in flight finish
+   * (so nothing is left half-written) and starts no new ones.
+   */
+  private async runBulk(kind: 'download' | 'upload', rows: Row[], totalBytes: number, work: (r: Row, via: RemoteClient) => Promise<number>) {
+    const n = rows.length, files = `${n} file${n === 1 ? '' : 's'}`;
+    const size = totalBytes > 0 ? ` (${formatSize(totalBytes)})` : '';
     const page = this.settings.progressPage && n > 1
-      ? SyncProgress.start({ mode: 'upload', title: `Uploading ${n} files to the server`, subtitle: this.projectLabel(), total: n }) : undefined;
+      ? SyncProgress.start({ mode: kind, title: kind === 'download' ? `Downloading ${files}${size} from the server` : `Uploading ${files}${size} to the server`, subtitle: this.projectLabel(), total: n, totalBytes })
+      : undefined;
+    const ac = new AbortController();
+    page?.onStop(() => ac.abort());
+    this.bulkStop = ac;
+    const pools = new Map<string, RemoteClient[]>();
+    const workers = Math.min(Math.max(1, this.settings.parallelConnections), n);
+    let done = 0, next = 0;
+    const failed: string[] = [];
     try {
-      await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'SFTP Guard: uploading' }, async (prog) => {
-        for (const r of rows) {
-          prog.report({ message: r.t.rel });
-          page?.phase(r.t.rel, false);
-          await this.fileLock(r.uri.fsPath, () => this.guardedUpload(r.uri, r.t, force));
-          let size = 0;
-          try { size = fs.statSync(r.uri.fsPath).size; } catch { /* gone */ }
-          page?.step(r.t.rel, size);
-        }
+      await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `SFTP Guard: ${kind === 'download' ? 'downloading' : 'uploading'}` }, async (prog) => {
+        const worker = async (w: number) => {
+          while (next < rows.length && !ac.signal.aborted) {
+            const r = rows[next++];
+            const via = await this.pooled(r.t.cfg, w, pools);
+            prog.report({ message: r.t.rel });
+            try {
+              const b = await this.fileLock(r.uri.fsPath, () => work(r, via));
+              done++;
+              page?.step(r.t.rel, b);
+            } catch (e: any) {
+              failed.push(r.t.rel);
+              this.log(`${kind === 'download' ? 'Download' : 'Upload'} of ${r.t.rel} failed: ${e.message}`);
+              page?.step(r.t.rel, 0);
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: workers }, (_, w) => worker(w)));
       });
-    } catch (e: any) {
-      page?.finish(`Upload stopped: ${e.message}`, false);
-      throw e;
+    } finally {
+      for (const list of pools.values()) for (const c of new Set(list.slice(1))) if (c !== list[0]) c.close();
+      if (this.bulkStop === ac) this.bulkStop = undefined;
     }
-    if (page) page.finish(`Uploaded ${n} file${n === 1 ? '' : 's'} to the server.`);
-    else vscode.window.showInformationMessage(`Uploaded ${n} file(s).`);
+    const verb = kind === 'download' ? 'Downloaded' : 'Uploaded', where = kind === 'download' ? 'from the server' : 'to the server';
+    let msg: string, ok = true;
+    if (ac.signal.aborted) { ok = false; msg = `Stopped. ${verb} ${done} of ${n} files ${where}; the others were not touched.`; }
+    else if (failed.length) { ok = false; msg = `${verb} ${done} of ${n} files. ${failed.length} failed: ${failed.slice(0, 3).join(', ')}${failed.length > 3 ? ', …' : ''} (details in the SFTP Guard output).`; }
+    else msg = `${verb} ${files} ${where}.`;
+    if (page) page.finish(msg, ok);
+    else if (ok) vscode.window.showInformationMessage(msg);
+    else vscode.window.showWarningMessage(msg);
   }
 
   // ---------------------------------------------------------------- sftp.json uploadOnSave clash

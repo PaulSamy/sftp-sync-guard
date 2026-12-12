@@ -94,21 +94,43 @@ const N = Number(process.env.FILES || 3000), IMAGES = Number(process.env.IMAGES 
   assert.equal(deep.remoteStats.hashed, deep.remoteStats.files);
   ok('deep check re-hashes every file');
 
-  // progress: the scope (files + bytes) is known up front, then counts up to exactly that
+  // progress: one percentage for the whole check (listing + hashing), never backwards, ends at 100%
   {
-    let scope, last, calls = 0, before = true, phases = [];
-    const pg = await fastScan({ ...args, deep: true,
-      onPhase: (t) => phases.push(t),
-      onScope: (files, bytes) => { scope = { files, bytes }; before = false; },
-      onProgress: (files, bytes) => { assert.ok(!before, 'progress only after the scope is known'); calls++; last = { files, bytes };
-        assert.ok(files <= scope.files && bytes <= scope.bytes, 'never past 100%'); } });
-    assert.equal(scope.files, pg.remoteStats.hashed + pg.localStats.hashed);
-    const realBytes = [...pg.remoteSizes.values()].reduce((a, b) => a + b, 0) + [...pg.local.keys()].reduce((a, k) => a + fs.statSync(path.join(loc, k)).size, 0);
-    assert.equal(scope.bytes, realBytes, 'scope bytes = size of everything to hash');
-    assert.deepStrictEqual(last, scope, 'ends at exactly 100%');
-    assert.ok(calls > 1, 'reports progress more than once');
-    assert.ok(phases.some((p) => /^Checking \d+ new or changed files/.test(p)), 'tells what it is about to check');
-    ok(`progress: scope ${scope.files} files / ${scope.bytes} bytes known first, ${calls} updates, ends at 100%`);
+    const seen = [];
+    const warm = emptyCache();
+    await fastScan({ ...args, cache: warm });               // previous check gives the expected file counts
+    const pg = await fastScan({ ...args, cache: warm, deep: true, onProgress: (p) => seen.push(p) });
+    const pcts = seen.map((p) => p.pct).filter((x) => x !== undefined);
+    assert.ok(pcts.length > 5, 'reports progress many times');
+    for (let i = 1; i < pcts.length; i++) assert.ok(pcts[i] >= pcts[i - 1], 'never goes backwards');
+    assert.equal(pcts[pcts.length - 1], 100, 'ends at 100%');
+    assert.ok(seen.some((p) => /^Listing files/.test(p.detail) && p.pct > 0), 'listing itself moves the ring');
+    assert.ok(seen.some((p) => p.totalBytes > 0 && p.doneBytes === p.totalBytes), 'bytes reach the total');
+    assert.match(seen[seen.length - 1].filesText, /compared$/);
+    // first check ever: no expected counts yet, so a live count instead of a made-up percentage
+    const cold = [];
+    await fastScan({ ...args, cache: emptyCache(), onProgress: (p) => cold.push(p) });
+    assert.ok(cold.some((p) => p.pct === undefined && /found$/.test(p.filesText)), 'first check shows "N found"');
+    ok(`progress: ${pcts.length} updates, listing counted, never backwards, ends at 100%`);
+  }
+
+  // parallel server hashing gives exactly the same result as one batch at a time
+  {
+    const one = await fastScan({ ...args, cache: emptyCache(), deep: true, parallel: 1 });
+    const four = await fastScan({ ...args, cache: emptyCache(), deep: true, parallel: 4 });
+    assert.equal(four.remote.size, one.remote.size);
+    for (const [k, v] of one.remote) assert.equal(four.remote.get(k), v, k);
+    ok(`parallel hashing (4 at once) matches one-at-a-time on ${one.remote.size} files`);
+  }
+
+  // Stop: a running check ends quickly with "Stopped"
+  {
+    const ac = new AbortController();
+    const t0 = Date.now();
+    const run = fastScan({ ...args, cache: emptyCache(), deep: true, signal: ac.signal });
+    setTimeout(() => ac.abort(), 30);
+    await assert.rejects(run, /Stopped/);
+    ok(`Stop ends a running check (${Date.now() - t0} ms)`);
   }
 
   // odd names

@@ -164,6 +164,12 @@
       {
         "command": "sftpGuard.ignoreExtension",
         "title": "SFTP Guard: Ignore This File Type"
+      },
+      {
+        "command": "sftpGuard.stop",
+        "title": "Stop Check / Download / Upload",
+        "category": "SFTP Guard",
+        "icon": "$(debug-stop)"
       }
     ],
     "configuration": {
@@ -312,6 +318,13 @@
           "default": 3,
           "minimum": 0,
           "description": "Close the progress page this many seconds after it finishes successfully (0 = keep it open). Moving the mouse over it keeps it open."
+        },
+        "sftpGuard.parallelConnections": {
+          "type": "number",
+          "default": 4,
+          "minimum": 1,
+          "maximum": 8,
+          "description": "How many files are downloaded or uploaded at once, each over its own connection (same login), and how many hashing jobs run on the server during a full check. 1 = one at a time."
         }
       }
     },

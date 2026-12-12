@@ -20,6 +20,26 @@ export class SyncProgress {
   /** Set when a newer operation took over the page: this one must not post to it any more. */
   private detached = false;
   private startMsg: any;
+  private stopHandlers: (() => void)[] = [];
+  private stopped = false;
+
+  /** Called when the user clicks Stop on the page (or runs "SFTP Guard: Stop"). */
+  onStop(cb: () => void) { if (this.stopped) cb(); else this.stopHandlers.push(cb); }
+
+  /** Stop whatever the page currently shows. False if nothing is running. */
+  static stopCurrent(): boolean {
+    const c = SyncProgress.current;
+    if (!c || c.detached || c.doneMsg) return false;
+    c.requestStop();
+    return true;
+  }
+
+  private requestStop() {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.post({ type: 'stopping' });
+    for (const cb of this.stopHandlers.splice(0)) cb();
+  }
 
   static start(opts: { mode: ProgressMode; title: string; subtitle?: string; total?: number; totalBytes?: number }): SyncProgress {
     const prev = SyncProgress.current;
@@ -54,7 +74,11 @@ export class SyncProgress {
   private openPanel() {
     const panel = vscode.window.createWebviewPanel('sftpGuard.progress', 'SFTP Guard', { viewColumn: vscode.ViewColumn.Active, preserveFocus: true }, { enableScripts: true });
     panel.webview.html = html(crypto.randomBytes(16).toString('base64'));
-    panel.webview.onDidReceiveMessage((m) => { if (m?.type === 'close') panel.dispose(); });
+    panel.webview.onDidReceiveMessage((m) => {
+      if (m?.type === 'close') panel.dispose();
+      // the page always shows the newest operation, so a Stop click is meant for that one
+      if (m?.type === 'stop') SyncProgress.stopCurrent();
+    });
     this.panel = panel;
     this.listen(panel);
   }
@@ -82,6 +106,13 @@ export class SyncProgress {
 
   private totalBytes = 0;
   private scopeMsg?: any;
+  /** A full check's own progress (percent, counts, current step); replaces the file-count view. */
+  private scan?: { pct?: number; filesText: string; doneBytes: number; totalBytes: number; detail: string };
+
+  setScan(p: { pct?: number; filesText: string; doneBytes: number; totalBytes: number; detail: string }) {
+    this.scan = p;
+    this.flush();
+  }
 
   /** The work ahead is known: `files` files, `bytes` bytes. Progress is measured against it. */
   setScope(files: number, bytes: number) {
@@ -117,6 +148,7 @@ export class SyncProgress {
 
   private sendProgress() {
     this.lastPost = Date.now();
+    if (this.scan) { this.post({ type: 'scan', ...this.scan, elapsed: Date.now() - this.started }); return; }
     this.post({ type: 'progress', done: this.done, total: this.total, file: this.file, bytes: this.bytes, elapsed: Date.now() - this.started });
   }
 
@@ -205,6 +237,10 @@ function html(nonce: string): string {
   @keyframes drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
   button:hover { background: var(--vscode-button-hoverBackground); }
   .finished button { display: inline-block; }
+  button.stop { display: inline-block; background: var(--vscode-button-secondaryBackground, rgba(128,128,128,.2)); color: var(--vscode-button-secondaryForeground, inherit); }
+  button.stop:hover { background: var(--vscode-button-secondaryHoverBackground, rgba(128,128,128,.3)); }
+  button.stop:disabled { opacity: .6; cursor: default; }
+  .finished button.stop { display: none; }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } .pkt { opacity: .8; left: 45%; } }
 </style></head>
 <body><div class="wrap" id="root">
@@ -228,6 +264,7 @@ function html(nonce: string): string {
   <div class="file" id="file">Connecting…</div>
   <div class="summary" id="summary"></div>
   <div class="foot" id="foot"></div>
+  <button id="stop" class="stop">Stop</button>
   <button id="close">Close<span class="drain" id="drain"></span></button>
 </div>
 <script nonce="${nonce}">
@@ -235,8 +272,30 @@ function html(nonce: string): string {
   const $ = (id) => document.getElementById(id);
   const root = $('root'), fg = $('fg'), C = 314.16;
   let shown = 0, target = 0, closing = false, totalBytes = 0;
+  // Rates over the last ~8 seconds, not since the start: early slow seconds (connecting, listing)
+  // otherwise make the estimate wildly long.
+  const meter = () => { let s = []; return (t, w) => {
+    s.push([t, w]); while (s.length > 2 && t - s[0][0] > 8000) s.shift();
+    const dt = t - s[0][0], dw = w - s[0][1];
+    return dt >= 1500 && dw > 0 ? dw / dt : null; // per millisecond
+  }; };
+  let workRate = meter(), byteRate = meter();
+  function showRates(elapsed, work, totalWork, bytes) {
+    const br = bytes ? byteRate(elapsed, bytes) : null;
+    $('sSpeed').textContent = br ? mb(br * 1000) + '/s' : '–';
+    if (totalWork > 0 && work >= totalWork) { $('sEta').textContent = '–'; return; }
+    const wr = totalWork > 0 ? workRate(elapsed, work) : null;
+    $('sEta').textContent = wr && elapsed > 2500 ? '~' + dur((totalWork - work) / wr) : '…';
+  }
   const mb = (b) => b < 1024 ? Math.round(b) + ' B' : b < 1048576 ? (b / 1024).toFixed(b < 10240 ? 1 : 0) + ' KB' : (b / 1048576).toFixed(1) + ' MB';
-  const dur = (ms) => { const s = Math.round(ms / 1000); return s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s'; };
+  const dur = (ms) => {
+    const s = Math.max(1, Math.round(ms / 1000));
+    if (s < 60) return s + ' s';
+    const m = Math.floor(s / 60);
+    if (m < 10) return m + ' min ' + String(s % 60).padStart(2, '0') + ' s';
+    if (m < 60) return m + ' min';
+    return Math.floor(m / 60) + ' h ' + String(m % 60).padStart(2, '0') + ' min';
+  };
   function animate() {            // smooth count-up of the percentage
     shown += (target - shown) * 0.18;
     if (Math.abs(target - shown) < 0.2) shown = target;
@@ -255,26 +314,38 @@ function html(nonce: string): string {
       $('summary').textContent = ''; $('foot').textContent = ''; $('file').textContent = 'Connecting…'; $('sEta').nextElementSibling.textContent = 'left';
       $('sFiles').textContent = m.total ? '0 / ' + m.total : '0'; $('sBytes').textContent = '–'; $('sSpeed').textContent = '–'; $('sEta').textContent = '–'; if (totalBytes) $('sBytes').textContent = '0 of ' + mb(totalBytes);
       shown = target = 0; animate();
+      workRate = meter(); byteRate = meter();
+      const stop = $('stop'); stop.disabled = false; stop.textContent = 'Stop';
     } else if (m.type === 'scope') {
       totalBytes = m.totalBytes || 0;
       if (m.total) root.classList.remove('indet');
       $('sFiles').textContent = '0 / ' + m.total;
       if (totalBytes) $('sBytes').textContent = '0 of ' + mb(totalBytes);
       if (!m.total) { target = 100; requestAnimationFrame(animate); }
+    } else if (m.type === 'scan') {
+      if (m.pct === undefined) root.classList.add('indet');
+      else { root.classList.remove('indet'); target = m.pct; requestAnimationFrame(animate); }
+      $('sFiles').textContent = m.filesText;
+      $('sBytes').textContent = m.totalBytes ? mb(m.doneBytes) + ' of ' + mb(m.totalBytes) : '–';
+      showRates(m.elapsed, m.pct ?? 0, m.pct === undefined ? 0 : 100, m.doneBytes);
+      $('file').textContent = m.detail;
     } else if (m.type === 'phase') {
       $('file').textContent = m.text;
       root.classList.toggle('indet', !!m.indeterminate);
     } else if (m.type === 'progress') {
       if (m.total) root.classList.remove('indet');
       $('sFiles').textContent = m.total ? m.done + ' / ' + m.total : String(m.done);
-      if (m.bytes) { $('sBytes').textContent = totalBytes ? mb(m.bytes) + ' of ' + mb(totalBytes) : mb(m.bytes); $('sSpeed').textContent = mb(m.bytes / Math.max(.5, m.elapsed / 1000)) + '/s'; }
+      if (m.bytes) $('sBytes').textContent = totalBytes ? mb(m.bytes) + ' of ' + mb(totalBytes) : mb(m.bytes);
       else if (totalBytes) $('sBytes').textContent = '0 of ' + mb(totalBytes);
-      if (totalBytes && m.bytes && m.bytes < totalBytes) $('sEta').textContent = '~' + dur(m.elapsed / m.bytes * (totalBytes - m.bytes));
-      else if (m.total && m.done && m.done < m.total) $('sEta').textContent = '~' + dur(m.elapsed / m.done * (m.total - m.done));
+      if (totalBytes) showRates(m.elapsed, m.bytes, totalBytes, m.bytes);
+      else showRates(m.elapsed, m.done, m.total, m.bytes);
       if (m.file) $('file').textContent = m.file;
       // measure by size when known (one big file is more work than many tiny ones)
       target = totalBytes ? Math.min(100, 100 * m.bytes / totalBytes) : m.total ? Math.min(100, 100 * m.done / m.total) : target;
       requestAnimationFrame(animate);
+    } else if (m.type === 'stopping') {
+      const stop = $('stop'); stop.disabled = true; stop.textContent = 'Stopping…';
+      $('file').textContent = 'Stopping after the files in progress finish…';
     } else if (m.type === 'done') {
       root.classList.remove('indet'); root.classList.add('finished', m.ok ? 'ok' : 'bad');
       target = 100; requestAnimationFrame(animate);
@@ -289,6 +360,7 @@ function html(nonce: string): string {
     }
   });
   $('close').onclick = () => vscode.postMessage({ type: 'close' });
+  $('stop').onclick = () => vscode.postMessage({ type: 'stop' });
   $('drain').addEventListener('animationend', () => { if (closing) vscode.postMessage({ type: 'close' }); });
   // moving the mouse over the page keeps it open: the bar fades out
   document.addEventListener('mousemove', () => {
