@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.4
+
+- **Update checks survive network hiccups.** A check that can't reach GitHub now retries, and if api.github.com keeps failing it uses github.com instead (latest release, release notes and the .vsix download). Before, one dropped connection gave "update check failed: timeout".
+- **Check for Updates** brings back the update page if it is already open.
+- A failed manual check now says what happened and offers **Try again** and **Open releases page**.
+
 ## 0.5.3
 
 - **Syncs can no longer run twice or clash.** Only one Download all / Upload all runs at a time. Clicking again, even after closing its progress tab, brings back the running one's page instead of starting a second copy.

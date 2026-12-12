@@ -5,7 +5,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { isNewer } from './core/version';
-import { fetchFollow } from './core/http';
+import { fetchFollow, redirectTarget, withRetry, changelogSection } from './core/http';
 import { UpdatePanel } from './updatePanel';
 
 const TOKEN_KEY = 'sftpGuard.githubToken';
@@ -13,7 +13,7 @@ const LAST_CHECK = 'sftpGuard.lastUpdateCheck';
 const SKIPPED = 'sftpGuard.skippedVersion';
 const EVERY = 6 * 60 * 60 * 1000; // check for a new version every 6 hours
 
-interface Release { tag_name: string; name: string; html_url: string; body?: string; assets: { name: string; url: string }[]; }
+interface Release { tag_name: string; name: string; html_url: string; body?: string; assets: { name: string; url: string; browser_download_url?: string }[]; }
 
 export class Updater {
   /** True while an update is downloading/installing: never run two installs at once. */
@@ -53,18 +53,25 @@ export class Updater {
     await this.check(false);
   }
 
-  async check(manual: boolean) {
+  async check(manual: boolean): Promise<void> {
     const repo = this.repo;
     if (!repo) { if (manual) vscode.window.showWarningMessage('SFTP Guard: no GitHub repo configured (sftpGuard.updateRepo).'); return; }
+    // A manual check while the update page is already open just brings it back (no network needed).
+    if (manual && UpdatePanel.revealCurrent()) return;
     let rel: Release;
     try {
-      rel = JSON.parse((await this.get(`https://api.github.com/repos/${repo}/releases/latest`, 'application/vnd.github+json')).toString('utf8'));
+      rel = await this.latestRelease(repo);
       await this.ctx.globalState.update(LAST_CHECK, Date.now());
     } catch (e: any) {
       this.log(`Update check failed: ${e.message}`);
       if (manual) {
-        const hint = /404/.test(e.message) ? ' If the repo is private, run "SFTP Guard: Set GitHub Token".' : '';
-        vscode.window.showWarningMessage(`SFTP Guard: update check failed (${e.message}).${hint}`);
+        const AGAIN = 'Try again', PAGE = 'Open releases page';
+        const why = /404/.test(e.message)
+          ? 'GitHub says the repo was not found. If it is private, run "SFTP Guard: Set GitHub Token".'
+          : `Couldn't reach GitHub (${e.message}). This is usually a short network hiccup.`;
+        const pick = await vscode.window.showWarningMessage(`SFTP Guard: update check failed. ${why}`, AGAIN, PAGE);
+        if (pick === AGAIN) return this.check(true);
+        if (pick === PAGE) vscode.env.openExternal(vscode.Uri.parse(`https://github.com/${repo}/releases/latest`));
       }
       return;
     }
@@ -90,12 +97,45 @@ export class Updater {
     });
   }
 
+  /**
+   * The latest release. Tries the GitHub API (with retries); if that keeps failing, falls back to
+   * github.com itself: /releases/latest redirects to the newest tag, the .vsix has a fixed URL, and
+   * the notes come from that tag's CHANGELOG.md.
+   */
+  private async latestRelease(repo: string): Promise<Release> {
+    try {
+      return await withRetry(async () => JSON.parse((await this.get(`https://api.github.com/repos/${repo}/releases/latest`, 'application/vnd.github+json', 10000)).toString('utf8')), 3);
+    } catch (apiErr: any) {
+      if (/^HTTP 404$/.test(apiErr.message) && (await this.ctx.secrets.get(TOKEN_KEY)) === undefined) throw apiErr;
+      this.log(`GitHub API unreachable (${apiErr.message}), trying github.com`);
+      try {
+        const target = await withRetry(() => redirectTarget(`https://github.com/${repo}/releases/latest`), 2);
+        const tag = target && /\/releases\/tag\/([^/?#]+)/.exec(target)?.[1];
+        if (!tag) throw new Error('no release found');
+        const version = decodeURIComponent(tag).replace(/^v/, '');
+        const name = `${this.ctx.extension.packageJSON.name}-${version}.vsix`;
+        let body = '';
+        try {
+          const md = (await fetchFollow(`https://raw.githubusercontent.com/${repo}/${tag}/CHANGELOG.md`, 'text/plain', undefined, 3, { timeout: 8000 })).toString('utf8');
+          body = changelogSection(md, version);
+        } catch { /* notes are optional */ }
+        const download = `https://github.com/${repo}/releases/download/${tag}/${name}`;
+        return { tag_name: decodeURIComponent(tag), name: tag, html_url: target!, body, assets: [{ name, url: download, browser_download_url: download }] };
+      } catch (e: any) {
+        throw new Error(apiErr.message === e.message ? e.message : `${apiErr.message}; github.com: ${e.message}`);
+      }
+    }
+  }
+
   private async install(rel: Release, version: string, page: UpdatePanel) {
     const asset = rel.assets.find((a) => a.name.endsWith('.vsix'));
     if (!asset) { page.failed('That release has no .vsix file attached. Try again in a few minutes, the release may still be building.'); return; }
     try {
       page.phase(`Downloading v${version}…`);
-      const data = await this.get(asset.url, 'application/octet-stream');
+      // Public repo: the plain download link (github.com). Private repo: the API link, which takes the token.
+      const token = await this.ctx.secrets.get(TOKEN_KEY);
+      const url = !token && asset.browser_download_url ? asset.browser_download_url : asset.url;
+      const data = await withRetry(() => this.get(url, 'application/octet-stream', 60000), 3);
       const file = path.join(os.tmpdir(), asset.name);
       await fs.promises.writeFile(file, data);
       page.phase('Installing…');
@@ -108,8 +148,8 @@ export class Updater {
     page.installed(version);
   }
 
-  private async get(url: string, accept: string): Promise<Buffer> {
+  private async get(url: string, accept: string, timeout = 20000): Promise<Buffer> {
     const token = await this.ctx.secrets.get(TOKEN_KEY);
-    return fetchFollow(url, accept, token, 5);
+    return fetchFollow(url, accept, token, 5, { timeout });
   }
 }

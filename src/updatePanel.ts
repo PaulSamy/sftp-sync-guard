@@ -20,6 +20,14 @@ export class UpdatePanel {
     return p;
   }
 
+  /** Bring an open update page to the front. False if there is none. */
+  static revealCurrent(): boolean {
+    const c = UpdatePanel.current;
+    if (!c || c.closed) return false;
+    c.panel.reveal(undefined, false);
+    return true;
+  }
+
   private constructor(info: { current: string; latest: string; notes: string }, onChoice: (c: UpdateChoice) => void) {
     this.panel = vscode.window.createWebviewPanel('sftpGuard.update', `SFTP Guard v${info.latest}`,
       { viewColumn: vscode.ViewColumn.Active, preserveFocus: true }, { enableScripts: true });

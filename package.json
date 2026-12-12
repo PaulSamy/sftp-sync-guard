@@ -541,7 +541,8 @@
     "package": "vsce package",
     "test": "npm run compile && node test/backup.js && node test/run.js && node test/fastscan.js && node test/ignore.js && node test/notes.js && node test/queue.js",
     "release": "npm version patch -m \"Release v%s\" && git push --follow-tags",
-    "release:minor": "npm version minor -m \"Release v%s\" && git push --follow-tags"
+    "release:minor": "npm version minor -m \"Release v%s\" && git push --follow-tags",
+    "test:network": "npm run compile && node test/updater-fallback.js"
   },
   "dependencies": {
     "ignore": "^5.3.2",
