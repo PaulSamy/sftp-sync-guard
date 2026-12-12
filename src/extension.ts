@@ -9,6 +9,7 @@ import { Updater } from './updater';
 import { ChangeEntry, parseChangelog, lineStats, renderChangelog } from './core/changelog';
 import { TeamChangesProvider, BackupsProvider, TeamRow, HistoryRow } from './panels';
 import { execFileSync } from 'child_process';
+import { fastScan, loadCache, saveCache, ScanCache } from './core/fastscan';
 import { BackupStore, BackupAction, BackupEntry, projectFolderName } from './core/backup';
 import { GuardDecorations, GuardTreeProvider, ViewModel, ViewRow, ViewServer, groupRows, uriFromArg } from './view';
 import { SyncState, classify, isBlocking, uploadIsSafe, sha256, STATE_LABEL } from './core/state';
@@ -58,6 +59,7 @@ class Guard implements vscode.Disposable, ViewModel {
   private timer?: NodeJS.Timeout;
   private scanTimer?: NodeJS.Timeout;
   private backups = new Map<string, BackupStore>();
+  private scanCaches = new Map<string, ScanCache>();
   private team = new Map<string, ChangeEntry[]>();   // cfg.key -> changelog entries
   private teamProvider = new TeamChangesProvider(() => this.teamRows());
   private backupProvider = new BackupsProvider(() => this.history());
@@ -92,7 +94,7 @@ class Guard implements vscode.Disposable, ViewModel {
       vscode.workspace.onDidSaveTextDocument((d) => this.onDidSave(d)),
       vscode.workspace.onDidChangeConfiguration((e) => {
         if (!e.affectsConfiguration('sftpGuard')) return;
-        if (e.affectsConfiguration('sftpGuard.profile')) this.reload();
+        if (e.affectsConfiguration('sftpGuard.profile') || e.affectsConfiguration('sftpGuard.ignore')) this.reload();
         if (e.affectsConfiguration('sftpGuard.yourName')) { this.nameCache = undefined; this.teamProvider.refresh(); }
         this.restartPolling();
       }),
@@ -128,6 +130,8 @@ class Guard implements vscode.Disposable, ViewModel {
       scanOnStartup: c.get<boolean>('scanOnStartup', true),
       scanInterval: c.get<number>('scanInterval', 10),
       profile: c.get<string>('profile', ''),
+      ignore: c.get<string[]>('ignore', []),
+      deepCheckHours: c.get<number>('deepCheckHours', 24),
       backupEnabled: c.get<boolean>('backup.enabled', true),
       changelogEnabled: c.get<boolean>('changelog.enabled', true),
       changelogFile: c.get<string>('changelog.remoteFile', ''),
@@ -145,7 +149,7 @@ class Guard implements vscode.Disposable, ViewModel {
       const file = path.join(folder.uri.fsPath, '.vscode', 'sftp.json');
       if (!fs.existsSync(file)) continue;
       try {
-        const cfgs = parseSftpJson(fs.readFileSync(file, 'utf8'), folder.uri.fsPath, this.settings.profile || undefined)
+        const cfgs = parseSftpJson(fs.readFileSync(file, 'utf8'), folder.uri.fsPath, this.settings.profile || undefined, this.settings.ignore)
           .filter((c) => {
             if (c.protocol !== 'sftp') this.log(`Skipping ${c.name ?? c.host}: protocol "${c.protocol}" not supported (SFTP only).`);
             return c.protocol === 'sftp';
@@ -166,6 +170,7 @@ class Guard implements vscode.Disposable, ViewModel {
     this.serverErr.clear();
     this.backups.clear();
     this.team.clear();
+    this.scanCaches.clear();
     this.scan = undefined;
     this.loadConfigs();
     this.fire();
@@ -377,7 +382,7 @@ class Guard implements vscode.Disposable, ViewModel {
     const key = doc.uri.fsPath;
     if (this.suppressSave.has(key)) return;
     const t = this.target(doc.uri);
-    if (!t) return;
+    if (!t) { this.plainUpload(doc.uri); return; }
     const prev = this.saveLocks.get(key) ?? Promise.resolve();
     const next = prev.then(() => this.guardedUpload(doc.uri, t)).catch((e) => {
       this.log(`Upload of ${t.rel} failed: ${e.message}`);
@@ -810,6 +815,9 @@ class Guard implements vscode.Disposable, ViewModel {
     reg('sftpGuard.backup.openFolder', safe(() => this.openBackupFolder()));
     reg('sftpGuard.openSettings', () => vscode.commands.executeCommand('workbench.action.openSettings', '@ext:PaulSamy.sftp-sync-guard'));
     reg('sftpGuard.switchProfile', safe(() => this.switchProfile()));
+    reg('sftpGuard.ignorePath', (u?: vscode.Uri, sel?: vscode.Uri[]) => this.ignorePaths(u, sel).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
+    reg('sftpGuard.deepCheck', () => vscode.commands.executeCommand('sftpGuard.status.focus').then(() => this.checkAll(true, true)));
+    reg('sftpGuard.manageIgnored', safe(() => this.manageIgnored()));
     reg('sftpGuard.setName', safe(async () => {
       const cur = this.yourName();
       const name = await vscode.window.showInputBox({ title: 'SFTP Guard: your name', value: cur, prompt: 'Shown to your teammate in Team Changes.', ignoreFocusOut: true });
@@ -835,9 +843,9 @@ class Guard implements vscode.Disposable, ViewModel {
 
   // ---------------------------------------------------------------- whole project
 
-  private checkAll(manual = false): Promise<void> {
+  private checkAll(manual = false, deep = false): Promise<void> {
     if (this.scanning) return this.scanning;
-    this.scanning = this.runScan()
+    this.scanning = this.runScan(deep)
       .catch((e) => {
         this.log(`Check all failed: ${e.message}`);
         if (manual) vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`);
@@ -847,7 +855,36 @@ class Guard implements vscode.Disposable, ViewModel {
     return this.scanning;
   }
 
-  private async runScan() {
+  private cacheFile(cfg: SftpConfig) {
+    return path.join(this.ctx.globalStorageUri.fsPath, `scan-${sha256(Buffer.from(cfg.key + '|' + cfg.contextAbs)).slice(0, 16)}.json`);
+  }
+
+  /** Hash both sides: fast (cached, changed files only) when possible, else the full method. */
+  private async hashBothSides(cfg: SftpConfig, forceDeep: boolean): Promise<{ remote: Map<string, string>; local: Map<string, string> }> {
+    const s = this.settings;
+    const ign = (rel: string) => isIgnored(cfg, rel);
+    if (!s.ignoreLineEndings) {
+      let cache = this.scanCaches.get(cfg.key);
+      if (!cache) { cache = loadCache(this.cacheFile(cfg)); this.scanCaches.set(cfg.key, cache); }
+      const deep = forceDeep || (s.deepCheckHours > 0 && Date.now() - cache.deepAt > s.deepCheckHours * 3600e3);
+      const r = await fastScan({
+        client: this.client(cfg), remoteRoot: cfg.remotePath, localRoot: cfg.contextAbs,
+        pruneNames: s.scanPrune, pruneDirs: cfg.ignoredDirs, isIgnored: ign, cache, deep,
+      });
+      if (r) {
+        try { saveCache(this.cacheFile(cfg), cache); } catch (e: any) { this.log(`Could not save scan cache: ${e.message}`); }
+        const f = (x: { files: number; hashed: number; ms: number }) => `${x.files} files, ${x.hashed} hashed, ${x.ms} ms`;
+        this.log(`Fast check${deep ? ' (deep: re-hashed everything)' : ''}: server ${f(r.remoteStats)}; local ${f(r.localStats)}`);
+        return { remote: r.remote, local: r.local };
+      }
+      this.log('Fast check not supported by this server (needs GNU find and sha256sum); using full hashing.');
+    }
+    const remoteAll = await this.client(cfg).hashTree(cfg.remotePath, s.scanPrune, s.ignoreLineEndings);
+    const local = await hashLocalTree(cfg.contextAbs, s.scanPrune, ign, s.ignoreLineEndings);
+    return { remote: new Map([...remoteAll].filter(([rel]) => !ign(rel))), local };
+  }
+
+  private async runScan(deep = false) {
     const cfgs = this.allConfigs();
     if (!cfgs.length) { vscode.window.showInformationMessage('No SFTP config found in .vscode/sftp.json.'); return; }
     const s = this.settings;
@@ -856,24 +893,21 @@ class Guard implements vscode.Disposable, ViewModel {
 
     await vscode.window.withProgress({ location: { viewId: 'sftpGuard.status' } }, async () => {
       for (const cfg of cfgs) {
-        let remoteAll: Map<string, string>;
+        let remote: Map<string, string>, local: Map<string, string>;
         try {
-          remoteAll = await this.client(cfg).hashTree(cfg.remotePath, s.scanPrune, s.ignoreLineEndings);
+          ({ remote, local } = await this.hashBothSides(cfg, deep));
           this.serverErr.delete(cfg.key);
         } catch (e: any) {
           this.serverErr.set(cfg.key, e.message);
           throw e;
         }
-        const ign = (rel: string) => isIgnored(cfg, rel);
-        const local = await hashLocalTree(cfg.contextAbs, s.scanPrune, ign, s.ignoreLineEndings);
-        const remote = new Map([...remoteAll].filter(([rel]) => !ign(rel)));
         const keys = new Set([...local.keys(), ...remote.keys()]);
         for (const rel of keys) {
           total++;
           const t: Target = { cfg, rel, remotePath: remotePathFor(cfg, rel) };
           const l = local.get(rel) ?? null, r = remote.get(rel) ?? null;
           const state = classify(l, r, this.getBase(t));
-          if (state === 'synced') { if (r) await this.setBase(t, r); continue; }
+          if (state === 'synced') { if (r && this.getBase(t) !== r) await this.setBase(t, r); continue; }
           rows.push({ t, state, rel, uri: vscode.Uri.file(path.join(cfg.contextAbs, ...rel.split('/'))) });
         }
       }
@@ -977,6 +1011,65 @@ class Guard implements vscode.Disposable, ViewModel {
     if (name?.trim()) await vscode.workspace.getConfiguration('sftpGuard').update('yourName', name.trim(), vscode.ConfigurationTarget.Global);
   }
 
+  /**
+   * Files you told SFTP Guard to ignore are not checked, but saving them still
+   * uploads (as the SFTP extension would have), so ignoring never stops uploads.
+   */
+  private async plainUpload(uri: vscode.Uri) {
+    if (uri.scheme !== 'file') return;
+    const cfg = configForFile(this.allConfigs(), uri.fsPath);
+    if (!cfg) return;
+    const rel = relPath(cfg, uri.fsPath);
+    if (cfg.sftpIgnoreMatcher.ignores(rel)) return; // sftp.json says never upload
+    try {
+      await this.client(cfg).writeFile(remotePathFor(cfg, rel), fs.readFileSync(uri.fsPath));
+      this.log(`Uploaded ${rel} (ignored by SFTP Guard: no check)`);
+      vscode.window.setStatusBarMessage(`$(cloud-upload) Uploaded ${path.basename(uri.fsPath)} (not checked: ignored)`, 3000);
+    } catch (e: any) {
+      vscode.window.showErrorMessage(`SFTP Guard: upload of ${rel} failed: ${e.message}`);
+    }
+  }
+
+  /** Explorer right-click: add a folder/file to sftpGuard.ignore. */
+  private async ignorePaths(clicked?: vscode.Uri, selected?: vscode.Uri[]) {
+    const uris = (selected?.length ? selected : clicked ? [clicked] : []).filter((u) => u.scheme === 'file');
+    if (!uris.length) return;
+    const add: string[] = [];
+    for (const u of uris) {
+      const cfg = configForFile(this.allConfigs(), u.fsPath);
+      if (!cfg) continue;
+      let isDir = false;
+      try { isDir = fs.statSync(u.fsPath).isDirectory(); } catch { /* gone */ }
+      add.push(relPath(cfg, u.fsPath) + (isDir ? '/' : ''));
+    }
+    if (!add.length) { vscode.window.showInformationMessage('That is outside the folder covered by .vscode/sftp.json.'); return; }
+    const conf = vscode.workspace.getConfiguration('sftpGuard');
+    const list = [...new Set([...this.settings.ignore, ...add])];
+    await conf.update('ignore', list, vscode.ConfigurationTarget.Workspace);
+    vscode.window.showInformationMessage(`SFTP Guard now ignores ${add.join(', ')}. Undo with "SFTP Guard: Manage Ignored Folders".`);
+  }
+
+  private async manageIgnored() {
+    const list = this.settings.ignore;
+    type It = vscode.QuickPickItem & { add?: boolean };
+    const items: It[] = [
+      { label: '$(add) Add a folder or pattern…', add: true },
+      ...list.map((p) => ({ label: p, picked: true })),
+    ];
+    const qp = await vscode.window.showQuickPick(items, {
+      canPickMany: true, title: 'Ignored by SFTP Guard (untick to stop ignoring)',
+      placeHolder: 'Ticked = ignored. Paths are relative to the project, e.g. logs/ or public/gallery/',
+    });
+    if (!qp) return;
+    let next = qp.filter((i) => !i.add).map((i) => i.label);
+    if (qp.some((i) => i.add)) {
+      const v = await vscode.window.showInputBox({ title: 'Ignore a folder or pattern', prompt: 'Relative to the project. Examples: logs/   public/gallery/   *.log', ignoreFocusOut: true });
+      if (v?.trim()) next.push(v.trim());
+    }
+    next = [...new Set(next)];
+    await vscode.workspace.getConfiguration('sftpGuard').update('ignore', next, vscode.ConfigurationTarget.Workspace);
+  }
+
   private async switchProfile() {
     const withProfiles = this.allConfigs().filter((c) => c.profiles.length);
     if (!withProfiles.length) {
@@ -998,10 +1091,18 @@ class Guard implements vscode.Disposable, ViewModel {
     if (!this.settings.enabled || !this.settings.uploadOnSave) return;
     const clash = this.allConfigs().filter((c) => c.uploadOnSave);
     if (!clash.length) return;
-    const OFF = 'Turn it off in sftp.json', KEEP = 'Keep SFTP uploading (warn only)';
+    const OFF = 'Use SFTP Guard (recommended)', KEEP = 'Keep the SFTP extension';
+    this.log('Asking who should upload on save (uploadOnSave is on in sftp.json)');
     const pick = await vscode.window.showWarningMessage(
-      'SFTP Guard: "uploadOnSave" is on in .vscode/sftp.json, so the SFTP extension uploads every save without checking the server first, and SFTP Guard cannot stop it. Let SFTP Guard do the uploading instead (it checks first)?',
+      'Who should upload your files when you save?',
+      {
+        modal: true,
+        detail: 'Right now the SFTP extension uploads every save straight away. It never checks whether your teammate changed the file first, so it can overwrite their work, and SFTP Guard can\'t stop it.\n\n'
+          + '"Use SFTP Guard": saving still uploads automatically, but only after checking the server. If your teammate changed the file, you\'re asked first. (This sets "uploadOnSave": false in .vscode/sftp.json; nothing else changes.)\n\n'
+          + '"Keep the SFTP extension": nothing changes, and SFTP Guard can only warn you after an overwrite has happened.',
+      },
       OFF, KEEP);
+    this.log(`Upload-on-save choice: ${pick ?? 'dismissed'}`);
     if (pick === KEEP) {
       await vscode.workspace.getConfiguration('sftpGuard').update('uploadOnSave', false, vscode.ConfigurationTarget.Workspace);
     } else if (pick === OFF) {
@@ -1014,7 +1115,7 @@ class Guard implements vscode.Disposable, ViewModel {
         }
         fs.writeFileSync(file, text);
       }
-      vscode.window.showInformationMessage('Done. Saves are now uploaded by SFTP Guard after a server check. Tell your teammate to install SFTP Guard too.');
+      vscode.window.showInformationMessage('Done. Your saves are now uploaded by SFTP Guard, after a server check. Your teammate should install SFTP Guard and choose the same.');
     }
   }
 

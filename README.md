@@ -12,7 +12,7 @@ It works next to the **SFTP** extension and reads the same `.vscode/sftp.json`, 
   - **Edit anyway (overwrite on save)**: the bypass. You can edit, and your next save replaces the server copy.
 - **Guards every save.** Before uploading, it re-checks the server. If someone uploaded in the meantime, you get **Overwrite server / Compare / Don't upload**. Your save stays on disk either way.
 - **Re-checks open files** every 20 seconds and when VS Code regains focus, so you notice your teammate's upload while you have the file open.
-- **Checks the whole project** on both sides when VS Code opens it and every 10 minutes after that. This is one command on the server.
+- **Checks the whole project** on both sides when VS Code opens it and every 10 minutes after that, using the fast check described below.
 - **SFTP Guard panel** in the Activity Bar (the shield icon, next to Source Control). It has three sections:
   - **Sync Status**: one summary line ("4 files need attention" or "All 240 files in sync"), then the files that differ, grouped into **Both changed**, **Teammate changed**, **Different** (no record of which is newer), and **Your changes**.
     - Click a file to compare it with the server.
@@ -37,6 +37,37 @@ It works next to the **SFTP** extension and reads the same `.vscode/sftp.json`, 
   - the files get **↓** in your Explorer
   - any of them you have open locks right away
   - if you have unsaved edits in one of them, the popup is a warning with a **Compare** button
+
+## Fast check
+
+Re-reading every file on every check gets slow once a site has a big gallery. So SFTP Guard only reads files that changed:
+
+1. **Listing.** One command on the server lists every file's size, modified time and change time. Locally it does the same. No file contents are read, so this takes milliseconds even for tens of thousands of files.
+2. **Reuse.** For each file, the hash from the previous check is reused if its size and both times are unchanged. The *change time* is set by the server's file system on every write and can't be faked by upload tools, so an edited file always shows up as changed.
+3. **Hash only what changed.** New and changed files are hashed in one batch command.
+
+With nothing changed, a full check reads zero files. Measured on ~3,000 files plus 91 MB of images per side:
+
+| | Time |
+|---|---|
+| Old method (read everything every time) | 28.9 s |
+| First fast check (reads everything once) | 1.2 s |
+| Fast check, nothing changed | 0.22 s |
+| Fast check, 3 files changed | 0.30 s |
+
+These numbers come from a test server on Windows, which makes the old method look extra slow. On a Linux VPS the old method is quicker, but the fast check still never re-reads unchanged files.
+
+As a safety net, everything is re-hashed once a day (`sftpGuard.deepCheckHours`) and whenever you run **SFTP Guard: Deep Check**. Folders you ignore are skipped on the server before any work happens. The fast check needs GNU `find` and `sha256sum`, which every normal Linux VPS has. On other servers SFTP Guard falls back to the old method on its own.
+
+## Ignoring folders
+
+You decide what SFTP Guard skips. Nothing is ignored by default except `.git`, `node_modules`, `.vscode`, and whatever your sftp.json already ignores.
+
+- **Add a folder:** right-click it in the Explorer and choose **SFTP Guard: Ignore**. You can select several first.
+- **Review or remove:** in the panel, open **…** and choose **Manage Ignored Folders**. Untick an entry to stop ignoring it, or add a path or pattern by hand.
+- **Edit by hand:** the list is the `sftpGuard.ignore` setting, with paths relative to the project, e.g. `logs/`, `public/gallery/` or `*.log`.
+
+Ignored files get no checks, marks, locks or prompts. Saving one still uploads it as usual, just without the server check, so ignoring a folder never stops your uploads.
 
 ## Team changelog
 

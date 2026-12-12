@@ -24,6 +24,10 @@ export interface SftpConfig {
   uploadOnSave: boolean;
   connectTimeout: number;
   ignoreMatcher: Ignore;
+  /** Folders the user chose to ignore (plain paths), pruned on the server during scans. */
+  ignoredDirs: string[];
+  /** Only sftp.json's own ignore rules (what the SFTP extension would never upload). */
+  sftpIgnoreMatcher: Ignore;
   /** Raw index in the sftp.json array (or 0), for editing the file later. */
   index: number;
   isArray: boolean;
@@ -41,15 +45,15 @@ export function expandHome(p: string | undefined): string | undefined {
 }
 
 /** Parse sftp.json text into resolved configs for one workspace folder. */
-export function parseSftpJson(text: string, workspaceRoot: string, profileOverride?: string): SftpConfig[] {
+export function parseSftpJson(text: string, workspaceRoot: string, profileOverride?: string, extraIgnore: string[] = []): SftpConfig[] {
   const errors: jsonc.ParseError[] = [];
   const raw = jsonc.parse(text, errors, { allowTrailingComma: true });
   if (errors.length || raw == null) throw new Error('Could not parse .vscode/sftp.json');
   const list: any[] = Array.isArray(raw) ? raw : [raw];
-  return list.map((entry, index) => resolveEntry(entry, index, Array.isArray(raw), workspaceRoot, profileOverride));
+  return list.map((entry, index) => resolveEntry(entry, index, Array.isArray(raw), workspaceRoot, profileOverride, extraIgnore));
 }
 
-function resolveEntry(entry: any, index: number, isArray: boolean, root: string, profileOverride?: string): SftpConfig {
+function resolveEntry(entry: any, index: number, isArray: boolean, root: string, profileOverride?: string, extraIgnore: string[] = []): SftpConfig {
   let cfg: any = { ...entry };
   const profileName = profileOverride || entry.defaultProfile;
   const usedProfile = entry.profiles && profileName && entry.profiles[profileName] ? profileName as string : undefined;
@@ -61,6 +65,10 @@ function resolveEntry(entry: any, index: number, isArray: boolean, root: string,
   const contextAbs = path.resolve(root, cfg.context || '.');
   const ig = ignore().add(DEFAULT_IGNORE);
   if (Array.isArray(cfg.ignore)) ig.add(cfg.ignore);
+  const sftpIg = ignore().add(DEFAULT_IGNORE);
+  if (Array.isArray(cfg.ignore)) sftpIg.add(cfg.ignore);
+  const userIgnore = extraIgnore.map((p) => p.trim().replace(/\\/g, '/')).filter(Boolean);
+  if (userIgnore.length) ig.add(userIgnore);
   if (cfg.ignoreFile) {
     const f = path.resolve(root, expandHome(cfg.ignoreFile)!);
     if (fs.existsSync(f)) ig.add(fs.readFileSync(f, 'utf8'));
@@ -85,6 +93,8 @@ function resolveEntry(entry: any, index: number, isArray: boolean, root: string,
     uploadOnSave: !!cfg.uploadOnSave,
     connectTimeout: Number(cfg.connectTimeout || 10000),
     ignoreMatcher: ig,
+    sftpIgnoreMatcher: sftpIg,
+    ignoredDirs: userIgnore.filter((p) => !/[*?[\]!]/.test(p)).map((p) => p.replace(/^\/+|\/+$/g, '')).filter(Boolean),
     index,
     isArray,
     profiles: entry.profiles ? Object.keys(entry.profiles) : [],

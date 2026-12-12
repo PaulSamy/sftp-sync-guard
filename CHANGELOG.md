@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- **Much faster full check.** The server sends one listing of file sizes and timestamps, so no file contents are read. Only new or changed files are hashed, and everything else reuses the last hash. If nothing changed, nothing is read. On ~3,000 files plus 91 MB of images, a check went from 28.9 s to 0.22 s. A deep re-hash runs once a day, or on demand with **Deep Check**.
+- **Ignore folders you choose** (logs, gallery, …): right-click a folder in the Explorer → **SFTP Guard: Ignore**, or use **Manage Ignored Folders**. The list starts empty. Ignored folders are skipped on the server too. Saving files in them still uploads, just without the check.
+- Clearer upload-on-save question: "Who should upload your files when you save?", with **Use SFTP Guard (recommended)** or **Keep the SFTP extension**. Choosing SFTP Guard changes only that one line in sftp.json.
+
 ## 0.3.0
 
 - **Team Changes**: every upload is recorded in a shared changelog on the server, kept in the SSH home folder and never in the website. The panel shows who changed which file and when, with +/− lines. **Show Changelog** opens the full history grouped by day.

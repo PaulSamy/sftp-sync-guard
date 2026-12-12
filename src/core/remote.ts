@@ -110,6 +110,23 @@ export class RemoteClient {
     }
   }
 
+  /** Run a command with data on its stdin (e.g. a NUL-separated file list). */
+  async execInput(cmd: string, input: Buffer): Promise<{ code: number; stdout: string; stderr: string } | undefined> {
+    if (this.canExec === false) return undefined;
+    const c = await this.connect();
+    return new Promise((resolve, reject) => {
+      c.exec(cmd, (err, stream) => {
+        if (err) return reject(err);
+        const out: Buffer[] = [];
+        let errOut = '';
+        stream.on('data', (d: Buffer) => out.push(d));
+        stream.stderr.on('data', (d: Buffer) => (errOut += d.toString('utf8')));
+        stream.on('close', (code: number) => resolve({ code: code ?? 0, stdout: Buffer.concat(out).toString('utf8'), stderr: errOut }));
+        stream.end(input);
+      });
+    });
+  }
+
   /** sha256 of a remote file, or null if it doesn't exist. */
   async hashFile(remotePath: string, ignoreLineEndings: boolean): Promise<string | null> {
     const filter = ignoreLineEndings ? `tr -d '\\r' < "$f" | H` : `H < "$f"`;

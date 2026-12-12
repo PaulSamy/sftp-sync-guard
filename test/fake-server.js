@@ -2,13 +2,18 @@
 // Remote paths are Git-Bash style (/c/Users/...), mapped to C:/Users/... for SFTP.
 const fs = require('fs');
 const { spawn } = require('child_process');
-const { Server, utils: { generateKeyPairSync, sftp: { STATUS_CODE, OPEN_MODE } } } = require('ssh2');
+const { Server, utils: { generateKeyPairSync, parseKey, sftp: { STATUS_CODE, OPEN_MODE } } } = require('ssh2');
 
 const BASH = process.env.TEST_BASH || (process.platform === 'win32' ? 'C:\\Program Files\\Git\\usr\\bin\\bash.exe' : 'bash');
 const toLocal = (p) => p.replace(/^\/([a-zA-Z])\//, '$1:/');
 
 function start({ port, user, password, allowExec = true }) {
-  const hostKey = generateKeyPairSync('ed25519').private;
+  // a freshly generated key occasionally fails to parse; make a new one until it does
+  let hostKey;
+  for (let i = 0; i < 10; i++) {
+    hostKey = generateKeyPairSync('ed25519').private;
+    if (!(parseKey(hostKey) instanceof Error)) break;
+  }
   const server = new Server({ hostKeys: [hostKey] }, (client) => {
     client.on('authentication', (ctx) => {
       if (ctx.method === 'password' && ctx.username === user && ctx.password === password) ctx.accept();
@@ -21,6 +26,7 @@ function start({ port, user, password, allowExec = true }) {
           if (!allowExec) return reject();
           const stream = accept();
           const p = spawn(BASH, ['-c', info.command]);
+          stream.pipe(p.stdin).on('error', () => {});
           p.stdout.pipe(stream, { end: false });
           p.stderr.pipe(stream.stderr, { end: false });
           p.on('close', (code) => { stream.exit(code ?? 0); stream.end(); });

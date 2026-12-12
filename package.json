@@ -139,6 +139,22 @@
         "title": "Set Your Name",
         "category": "SFTP Guard",
         "icon": "$(account)"
+      },
+      {
+        "command": "sftpGuard.ignorePath",
+        "title": "SFTP Guard: Ignore"
+      },
+      {
+        "command": "sftpGuard.manageIgnored",
+        "title": "Manage Ignored Folders",
+        "category": "SFTP Guard",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "sftpGuard.deepCheck",
+        "title": "Deep Check (Re-hash Every File)",
+        "category": "SFTP Guard",
+        "icon": "$(search-fuzzy)"
       }
     ],
     "configuration": {
@@ -248,6 +264,20 @@
           "default": 30,
           "minimum": 0,
           "description": "Delete backups older than this many days. 0 = keep until the size limit is reached."
+        },
+        "sftpGuard.ignore": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Folders and files you want SFTP Guard to skip: no hash checks, Explorer marks, locks or prompts. Saving a file in one still uploads it as normal, just without the server check. Paths are relative to the project, e.g. `logs/` or `public/gallery/`, and wildcards like `*.log` work too. Empty by default. Tip: right-click a folder in the Explorer → **SFTP Guard: Ignore**."
+        },
+        "sftpGuard.deepCheckHours": {
+          "type": "number",
+          "default": 24,
+          "minimum": 0,
+          "description": "The quick check skips files whose size and timestamps did not change. Every this many hours it re-hashes every file anyway, as a safety net (0 = never automatically; use \"Deep Check\")."
         }
       }
     },
@@ -348,6 +378,16 @@
           "command": "sftpGuard.setName",
           "when": "view == sftpGuard.team",
           "group": "1_more@1"
+        },
+        {
+          "command": "sftpGuard.manageIgnored",
+          "when": "view == sftpGuard.status",
+          "group": "1_more@3"
+        },
+        {
+          "command": "sftpGuard.deepCheck",
+          "when": "view == sftpGuard.status",
+          "group": "1_more@4"
         }
       ],
       "view/item/context": [
@@ -438,6 +478,16 @@
         {
           "command": "sftpGuard.backup.restore",
           "when": "false"
+        },
+        {
+          "command": "sftpGuard.ignorePath",
+          "when": "false"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "sftpGuard.ignorePath",
+          "group": "7_modification@9"
         }
       ]
     }
@@ -446,7 +496,7 @@
     "compile": "tsc -p .",
     "watch": "tsc -w -p .",
     "package": "vsce package",
-    "test": "npm run compile && node test/backup.js && node test/run.js",
+    "test": "npm run compile && node test/backup.js && node test/run.js && node test/fastscan.js",
     "release": "npm version patch -m \"Release v%s\" && git push --follow-tags",
     "release:minor": "npm version minor -m \"Release v%s\" && git push --follow-tags"
   },
