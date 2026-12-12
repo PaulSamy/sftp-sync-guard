@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.6 (not released yet)
+## 0.5.6
 
 - **Check progress counts the listing too.** Both sides are listed at the same time, measured against the file counts from the previous check, so the ring moves during the part that takes most of the time on big projects. The first check ever shows a live "N found" count. The page now shows how many files were compared instead of "0 files".
 - **Stop button** on the progress page for checks, downloads and uploads, plus the command **SFTP Guard: Stop Check / Download / Upload**. Transfers stop between files, so nothing is left half-written. A stopped check changes nothing.
