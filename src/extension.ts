@@ -6,6 +6,7 @@ import * as jsonc from 'jsonc-parser';
 import { SftpConfig, parseSftpJson, configForFile, relPath, isIgnored, remotePathFor } from './core/config';
 import { RemoteClient, Credentials, hashLocalTree } from './core/remote';
 import { Updater } from './updater';
+import { GuardDecorations, GuardTreeProvider, ViewModel, ViewRow, ViewServer, groupRows, uriFromArg } from './view';
 import { SyncState, classify, isBlocking, uploadIsSafe, sha256, STATE_LABEL } from './core/state';
 
 const READONLY_ON = 'workbench.action.files.setActiveEditorReadonlyInSession';
@@ -20,6 +21,7 @@ interface FileInfo {
 }
 
 interface Target { cfg: SftpConfig; rel: string; remotePath: string; }
+type Row = { t: Target; state: SyncState; uri: vscode.Uri; rel: string };
 
 let guard: Guard | undefined;
 
@@ -35,7 +37,7 @@ export function deactivate() {
   guard?.dispose();
 }
 
-class Guard implements vscode.Disposable {
+class Guard implements vscode.Disposable, ViewModel {
   private out = vscode.window.createOutputChannel('SFTP Guard');
   private status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   private configs = new Map<string, SftpConfig[]>(); // workspace folder fsPath -> configs
@@ -50,9 +52,20 @@ class Guard implements vscode.Disposable {
   private suppressSave = new Set<string>();
   private disposables: vscode.Disposable[] = [];
   private timer?: NodeJS.Timeout;
+  private scanTimer?: NodeJS.Timeout;
+  private changed = new vscode.EventEmitter<void>();
+  readonly onDidChange = this.changed.event;
+  private scan?: { rows: Row[]; total: number; at: number };
+  private scanning?: Promise<void>;
+  private serverErr = new Map<string, string>();
+  private tree: GuardTreeProvider;
+  private view: vscode.TreeView<any>;
+  private deco = new GuardDecorations((p) => this.stateOf(p));
 
   constructor(private ctx: vscode.ExtensionContext) {
     this.status.command = 'sftpGuard.showActions';
+    this.tree = new GuardTreeProvider(this);
+    this.view = vscode.window.createTreeView('sftpGuard.status', { treeDataProvider: this.tree });
     this.loadConfigs();
     this.registerCommands();
 
@@ -65,8 +78,15 @@ class Guard implements vscode.Disposable {
       vscode.workspace.onWillSaveTextDocument((e) => this.onWillSave(e)),
       vscode.workspace.onDidSaveTextDocument((d) => this.onDidSave(d)),
       vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('sftpGuard') && this.restartPolling()),
+      vscode.workspace.onDidCloseTextDocument(() => this.fire()),
+      this.view.onDidChangeVisibility((e) => { if (e.visible && !this.scan && !this.scanning && this.allConfigs().length) this.checkAll(); }),
+      this.view, this.changed,
+      vscode.window.registerFileDecorationProvider(this.deco),
+      vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('sftpGuard.explorerBadges') && this.deco.refresh()),
     );
+    this.fire();
     this.restartPolling();
+    if (this.settings.enabled && this.settings.scanOnStartup && this.allConfigs().length) setTimeout(() => this.checkAll(), 3000);
     this.warnAboutSftpUploadOnSave();
     this.onActiveEditor(vscode.window.activeTextEditor);
   }
@@ -81,6 +101,8 @@ class Guard implements vscode.Disposable {
       pollInterval: c.get<number>('pollInterval', 20),
       ignoreLineEndings: c.get<boolean>('ignoreLineEndings', false),
       scanPrune: c.get<string[]>('scanPrune', ['.git', 'node_modules']),
+      scanOnStartup: c.get<boolean>('scanOnStartup', true),
+      scanInterval: c.get<number>('scanInterval', 10),
       profile: c.get<string>('profile', ''),
     };
   }
@@ -109,7 +131,10 @@ class Guard implements vscode.Disposable {
     this.clients.clear();
     this.info.clear();
     this.prompted.clear();
+    this.serverErr.clear();
+    this.scan = undefined;
     this.loadConfigs();
+    this.fire();
     this.checkVisible();
   }
 
@@ -178,11 +203,13 @@ class Guard implements vscode.Disposable {
         const base = this.getBase(t);
         const state = classify(local, remote, base);
         if (state === 'synced' && remote) await this.setBase(t, remote);
+        this.serverErr.delete(t.cfg.key);
         const fi: FileInfo = { state, local, remote, checkedAt: Date.now() };
         this.setInfo(key, fi);
         this.log(`${t.rel}: ${state}  local=${short(local)} server=${short(remote)} base=${short(base)}`);
         return fi;
       } catch (e: any) {
+        this.serverErr.set(t.cfg.key, e.message);
         const fi: FileInfo = { state: 'offline', checkedAt: Date.now(), error: e.message };
         this.setInfo(key, fi);
         this.log(`${t.rel}: check failed: ${e.message}`);
@@ -212,6 +239,9 @@ class Guard implements vscode.Disposable {
     if (this.timer) clearInterval(this.timer);
     const s = this.settings.pollInterval;
     if (s > 0) this.timer = setInterval(() => vscode.window.state.focused && this.checkVisible(), s * 1000);
+    if (this.scanTimer) clearInterval(this.scanTimer);
+    const m = this.settings.scanInterval;
+    if (m > 0) this.scanTimer = setInterval(() => this.settings.enabled && this.allConfigs().length && this.checkAll(), m * 60000);
     this.updateStatus();
   }
 
@@ -410,8 +440,8 @@ class Guard implements vscode.Disposable {
   }
 
   private registerCommands() {
-    const withUri = (fn: (u: vscode.Uri) => any) => (u?: vscode.Uri) => {
-      const uri = u instanceof vscode.Uri ? u : vscode.window.activeTextEditor?.document.uri;
+    const withUri = (fn: (u: vscode.Uri) => any) => (u?: any) => {
+      const uri = uriFromArg(u) ?? vscode.window.activeTextEditor?.document.uri;
       if (!uri) return;
       if (!this.target(uri)) { vscode.window.showInformationMessage('This file is not covered by .vscode/sftp.json (or is ignored).'); return; }
       return Promise.resolve(fn(uri)).catch((e: any) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`));
@@ -427,7 +457,9 @@ class Guard implements vscode.Disposable {
     reg('sftpGuard.forceUpload', withUri((u) => this.forceUpload(u)));
     reg('sftpGuard.allowEditing', withUri((u) => this.allowEditing(u)));
     reg('sftpGuard.showActions', withUri((u) => this.showActions(u)));
-    reg('sftpGuard.checkAll', () => this.checkAll().catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
+    reg('sftpGuard.checkAll', () => vscode.commands.executeCommand('sftpGuard.status.focus').then(() => this.checkAll(true)));
+    reg('sftpGuard.downloadGroup', (n: any) => this.bulkDownload(this.rowsOf(n)).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
+    reg('sftpGuard.uploadGroup', (n: any) => this.bulkUpload(this.rowsOf(n)).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
     reg('sftpGuard.reconnect', () => { this.creds.clear(); this.reload(); });
   }
 
@@ -439,7 +471,7 @@ class Guard implements vscode.Disposable {
       { label: '$(cloud-download) Sync from server', description: 'replace local copy', run: () => this.syncFromServer(uri) },
       { label: '$(cloud-upload) Upload to server', description: 'overwrite server copy', run: () => this.forceUpload(uri) },
       { label: '$(unlock) Edit anyway', description: 'next save overwrites the server', run: () => this.allowEditing(uri) },
-      { label: '$(checklist) Check all files…', run: () => this.checkAll() },
+      { label: '$(checklist) Check all files…', run: () => vscode.commands.executeCommand('sftpGuard.checkAll') },
     ];
     const p = await vscode.window.showQuickPick(items, { title: `${path.basename(uri.fsPath)} — ${fi ? labelFor(fi) : 'not checked yet'}` });
     await p?.run();
@@ -447,19 +479,35 @@ class Guard implements vscode.Disposable {
 
   // ---------------------------------------------------------------- whole project
 
-  private async checkAll() {
+  private checkAll(manual = false): Promise<void> {
+    if (this.scanning) return this.scanning;
+    this.scanning = this.runScan()
+      .catch((e) => {
+        this.log(`Check all failed: ${e.message}`);
+        if (manual) vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`);
+      })
+      .finally(() => { this.scanning = undefined; this.fire(); });
+    this.fire();
+    return this.scanning;
+  }
+
+  private async runScan() {
     const cfgs = this.allConfigs();
     if (!cfgs.length) { vscode.window.showInformationMessage('No SFTP config found in .vscode/sftp.json.'); return; }
     const s = this.settings;
-    type Row = { t: Target; state: SyncState; uri: vscode.Uri };
     const rows: Row[] = [];
     let total = 0;
 
-    await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'SFTP Guard', cancellable: false }, async (prog) => {
+    await vscode.window.withProgress({ location: { viewId: 'sftpGuard.status' } }, async () => {
       for (const cfg of cfgs) {
-        prog.report({ message: `hashing server files (${cfg.host})…` });
-        const remoteAll = await this.client(cfg).hashTree(cfg.remotePath, s.scanPrune, s.ignoreLineEndings);
-        prog.report({ message: 'hashing local files…' });
+        let remoteAll: Map<string, string>;
+        try {
+          remoteAll = await this.client(cfg).hashTree(cfg.remotePath, s.scanPrune, s.ignoreLineEndings);
+          this.serverErr.delete(cfg.key);
+        } catch (e: any) {
+          this.serverErr.set(cfg.key, e.message);
+          throw e;
+        }
         const ign = (rel: string) => isIgnored(cfg, rel);
         const local = await hashLocalTree(cfg.contextAbs, s.scanPrune, ign, s.ignoreLineEndings);
         const remote = new Map([...remoteAll].filter(([rel]) => !ign(rel)));
@@ -470,42 +518,62 @@ class Guard implements vscode.Disposable {
           const l = local.get(rel) ?? null, r = remote.get(rel) ?? null;
           const state = classify(l, r, this.getBase(t));
           if (state === 'synced') { if (r) await this.setBase(t, r); continue; }
-          rows.push({ t, state, uri: vscode.Uri.file(path.join(cfg.contextAbs, ...rel.split('/'))) });
+          rows.push({ t, state, rel, uri: vscode.Uri.file(path.join(cfg.contextAbs, ...rel.split('/'))) });
         }
       }
     });
 
+    this.scan = { rows, total, at: Date.now() };
     this.log(`Check all: ${total} files, ${rows.length} out of sync`);
     for (const r of rows) this.log(`  ${r.state.padEnd(15)} ${r.t.rel}`);
     this.checkVisible();
-    if (!rows.length) { vscode.window.showInformationMessage(`SFTP Guard: all ${total} files match the server.`); return; }
-
-    const order: SyncState[] = ['conflict', 'serverNewer', 'unknown', 'onlyOnServer', 'deletedOnServer', 'localAhead', 'newLocal'];
-    rows.sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state) || a.t.rel.localeCompare(b.t.rel));
-    const pullable = rows.filter((r) => r.state === 'serverNewer' || r.state === 'onlyOnServer');
-    const pushable = rows.filter((r) => r.state === 'localAhead' || r.state === 'newLocal');
-
-    type Item = vscode.QuickPickItem & { run?: () => any };
-    const items: Item[] = [];
-    if (pullable.length) items.push({ label: `$(cloud-download) Download all ${pullable.length} newer/missing from server`, description: 'safe: only files you did not change', run: () => this.bulkDownload(pullable) });
-    if (pushable.length) items.push({ label: `$(cloud-upload) Upload all ${pushable.length} of your un-uploaded changes`, description: 'safe: server copies unchanged since your last sync', run: () => this.bulkUpload(pushable) });
-    if (items.length) items.push({ label: '', kind: vscode.QuickPickItemKind.Separator });
-    for (const r of rows) items.push({ label: `${ICON[r.state]} ${r.t.rel}`, description: STATE_LABEL[r.state], run: () => this.rowActions(r) });
-
-    const pick = await vscode.window.showQuickPick(items, { title: `${rows.length} of ${total} files differ from the server`, matchOnDescription: true });
-    await pick?.run?.();
   }
 
-  private async rowActions(r: { t: Target; state: SyncState; uri: vscode.Uri }) {
-    const items: (vscode.QuickPickItem & { run: () => any })[] = [];
-    const onServer = r.state !== 'newLocal' && r.state !== 'deletedOnServer';
-    const onLocal = r.state !== 'onlyOnServer';
-    if (onServer && onLocal) items.push({ label: '$(diff) Compare', run: () => this.compare(r.uri) });
-    if (onServer) items.push({ label: '$(cloud-download) Download from server', description: onLocal ? 'replace local copy' : '', run: () => this.bulkDownload([r]) });
-    if (onLocal) items.push({ label: '$(cloud-upload) Upload to server', description: onServer ? 'overwrite server copy' : '', run: () => this.guardedUpload(r.uri, r.t, true) });
-    if (onLocal) items.push({ label: '$(go-to-file) Open', run: () => vscode.window.showTextDocument(r.uri) });
-    const p = await vscode.window.showQuickPick(items, { title: `${r.t.rel} — ${STATE_LABEL[r.state]}` });
-    await p?.run();
+  private rowsOf(node: any): Row[] {
+    const want = new Set(groupRows(node).map((r) => r.uri.fsPath));
+    return (this.scan?.rows ?? []).filter((r) => want.has(r.uri.fsPath));
+  }
+
+  // ---------------------------------------------------------------- ViewModel
+
+  servers(): ViewServer[] {
+    return this.allConfigs().map((c) => ({
+      key: c.key, label: c.name ? `${c.name} (${c.username}@${c.host})` : `${c.username}@${c.host}`,
+      remotePath: c.remotePath, connected: !!this.clients.get(c.key)?.connected, error: this.serverErr.get(c.key),
+    }));
+  }
+
+  openFiles(): ViewRow[] {
+    const out: ViewRow[] = [];
+    const seen = new Set<string>();
+    for (const d of vscode.workspace.textDocuments) {
+      const key = d.uri.fsPath;
+      if (seen.has(key)) continue;
+      const t = this.target(d.uri);
+      const fi = this.info.get(key);
+      if (!t || !fi) continue;
+      seen.add(key);
+      out.push({ uri: d.uri, rel: t.rel, state: fi.state });
+    }
+    return out.sort((a, b) => a.rel.localeCompare(b.rel));
+  }
+
+  scanResult() { return this.scan; }
+  isScanning() { return !!this.scanning; }
+
+  private fire() {
+    if (!this.tree) return;
+    const n = this.tree.attentionCount();
+    this.view.badge = n ? { value: n, tooltip: `${n} file(s) out of sync with the server` } : undefined;
+    this.changed.fire();
+    this.deco.refresh();
+  }
+
+  /** Freshest known state of a file: a single-file check beats the last full scan. */
+  private stateOf(fsPath: string): SyncState | undefined {
+    const fi = this.info.get(fsPath);
+    if (fi && fi.state !== 'checking' && fi.state !== 'offline') return fi.state;
+    return this.scan?.rows.find((r) => r.uri.fsPath === fsPath)?.state;
   }
 
   private async bulkDownload(rows: { t: Target; uri: vscode.Uri }[]) {
@@ -556,6 +624,14 @@ class Guard implements vscode.Disposable {
 
   private setInfo(key: string, fi: FileInfo) {
     this.info.set(key, fi);
+    if (this.scan && fi.state !== 'checking' && fi.state !== 'offline') {
+      const i = this.scan.rows.findIndex((r) => r.uri.fsPath === key);
+      if (i >= 0) {
+        if (fi.state === 'synced') this.scan.rows.splice(i, 1);
+        else this.scan.rows[i].state = fi.state;
+      }
+    }
+    this.fire();
     if (vscode.window.activeTextEditor?.document.uri.fsPath === key) this.updateStatus();
   }
 
@@ -582,9 +658,11 @@ class Guard implements vscode.Disposable {
 
   dispose() {
     if (this.timer) clearInterval(this.timer);
+    if (this.scanTimer) clearInterval(this.scanTimer);
     for (const c of this.clients.values()) c.close();
     this.disposables.forEach((d) => d.dispose());
     this.status.dispose();
+    this.view.dispose();
     this.out.dispose();
   }
 }

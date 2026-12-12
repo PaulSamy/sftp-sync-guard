@@ -31,22 +31,26 @@
       {
         "command": "sftpGuard.checkAll",
         "title": "Check All Files Against Server",
-        "category": "SFTP Guard"
+        "category": "SFTP Guard",
+        "icon": "$(refresh)"
       },
       {
         "command": "sftpGuard.syncFromServer",
         "title": "Sync This File From Server",
-        "category": "SFTP Guard"
+        "category": "SFTP Guard",
+        "icon": "$(cloud-download)"
       },
       {
         "command": "sftpGuard.compare",
         "title": "Compare This File With Server",
-        "category": "SFTP Guard"
+        "category": "SFTP Guard",
+        "icon": "$(diff)"
       },
       {
         "command": "sftpGuard.forceUpload",
         "title": "Upload This File (Overwrite Server)",
-        "category": "SFTP Guard"
+        "category": "SFTP Guard",
+        "icon": "$(cloud-upload)"
       },
       {
         "command": "sftpGuard.allowEditing",
@@ -56,17 +60,31 @@
       {
         "command": "sftpGuard.reconnect",
         "title": "Reconnect / Reload sftp.json",
-        "category": "SFTP Guard"
+        "category": "SFTP Guard",
+        "icon": "$(debug-restart)"
       },
       {
         "command": "sftpGuard.checkForUpdates",
         "title": "Check for Updates",
-        "category": "SFTP Guard"
+        "category": "SFTP Guard",
+        "icon": "$(extensions)"
       },
       {
         "command": "sftpGuard.setGithubToken",
         "title": "Set GitHub Token (private repo updates)",
         "category": "SFTP Guard"
+      },
+      {
+        "command": "sftpGuard.downloadGroup",
+        "title": "Download All From Server",
+        "category": "SFTP Guard",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "sftpGuard.uploadGroup",
+        "title": "Upload All",
+        "category": "SFTP Guard",
+        "icon": "$(cloud-upload)"
       }
     ],
     "configuration": {
@@ -118,8 +136,129 @@
           "type": "string",
           "default": "",
           "description": "GitHub repo (owner/name) to get updates from. Empty = the repo in this extension's package.json."
+        },
+        "sftpGuard.explorerBadges": {
+          "type": "boolean",
+          "default": true,
+          "description": "Mark out-of-sync files in the Explorer and on editor tabs (↓ server newer, ! conflict, ? differs, ↑ not uploaded, + new)."
+        },
+        "sftpGuard.scanOnStartup": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check all files against the server when VS Code opens the project (fills the SFTP Guard panel and Explorer marks)."
+        },
+        "sftpGuard.scanInterval": {
+          "type": "number",
+          "default": 10,
+          "minimum": 0,
+          "description": "Minutes between automatic full checks of all files, so teammates' uploads show up in the Explorer (0 = off)."
         }
       }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "sftpGuard",
+          "title": "SFTP Guard",
+          "icon": "resources/activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "sftpGuard": [
+        {
+          "id": "sftpGuard.status",
+          "name": "Sync Status",
+          "icon": "resources/activity.svg"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "sftpGuard.status",
+        "contents": "No .vscode/sftp.json found in this workspace.\nOpen the project folder that has your SFTP config, or create one:\n[Create SFTP config](command:sftp.config)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "sftpGuard.checkAll",
+          "when": "view == sftpGuard.status",
+          "group": "navigation@1"
+        },
+        {
+          "command": "sftpGuard.reconnect",
+          "when": "view == sftpGuard.status",
+          "group": "1_more@1"
+        },
+        {
+          "command": "sftpGuard.checkForUpdates",
+          "when": "view == sftpGuard.status",
+          "group": "1_more@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "sftpGuard.compare",
+          "when": "view == sftpGuard.status && viewItem =~ /differs/",
+          "group": "inline@1"
+        },
+        {
+          "command": "sftpGuard.syncFromServer",
+          "when": "view == sftpGuard.status && viewItem =~ /onServer/ && viewItem =~ /differs|^file onServer$/",
+          "group": "inline@2"
+        },
+        {
+          "command": "sftpGuard.forceUpload",
+          "when": "view == sftpGuard.status && viewItem =~ /onLocal/ && viewItem !~ /^file onServer onLocal$/",
+          "group": "inline@3"
+        },
+        {
+          "command": "sftpGuard.downloadGroup",
+          "when": "view == sftpGuard.status && viewItem == group-incoming",
+          "group": "inline"
+        },
+        {
+          "command": "sftpGuard.uploadGroup",
+          "when": "view == sftpGuard.status && viewItem == group-outgoing",
+          "group": "inline"
+        },
+        {
+          "command": "sftpGuard.reconnect",
+          "when": "view == sftpGuard.status && viewItem == server",
+          "group": "inline"
+        },
+        {
+          "command": "sftpGuard.compare",
+          "when": "view == sftpGuard.status && viewItem =~ /differs/",
+          "group": "1_actions@1"
+        },
+        {
+          "command": "sftpGuard.syncFromServer",
+          "when": "view == sftpGuard.status && viewItem =~ /onServer/",
+          "group": "1_actions@2"
+        },
+        {
+          "command": "sftpGuard.forceUpload",
+          "when": "view == sftpGuard.status && viewItem =~ /onLocal/",
+          "group": "1_actions@3"
+        },
+        {
+          "command": "sftpGuard.allowEditing",
+          "when": "view == sftpGuard.status && viewItem =~ /differs/",
+          "group": "1_actions@4"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "sftpGuard.downloadGroup",
+          "when": "false"
+        },
+        {
+          "command": "sftpGuard.uploadGroup",
+          "when": "false"
+        }
+      ]
     }
   },
   "scripts": {

@@ -12,7 +12,22 @@ It works next to the **SFTP** extension and reads the same `.vscode/sftp.json`, 
   - **Edit anyway (overwrite on save)**: the bypass. You can edit, and your next save replaces the server copy.
 - **Guards every save.** Before uploading, it re-checks the server. If someone uploaded in the meantime, you get **Overwrite server / Compare / Don't upload**. Your save stays on disk either way.
 - **Re-checks open files** every 20 seconds and when VS Code regains focus, so you notice your teammate's upload while you have the file open.
-- **Check All Files.** Hashes the whole project on both sides (one command on the server) and lists everything that differs. It also offers safe bulk actions: *download all files only the server changed* and *upload all files only you changed*.
+- **Checks the whole project** on both sides when VS Code opens it and every 10 minutes after that. This is one command on the server.
+- **SFTP Guard panel** in the Activity Bar (the shield icon, next to Source Control). It shows:
+  - your server and whether it's connected
+  - your open files with their state
+  - everything that differs, grouped into **Conflicts**, **Changed on Server**, and **Not Uploaded**
+
+  Each file has inline **Compare / Download / Upload** buttons. The groups have **Download all** (only files you didn't change) and **Upload all** (only files the server didn't change). A badge on the icon counts the files that need attention, and the ⟳ button re-checks everything.
+- **Explorer marks**, like Git's. A folder that contains an out-of-sync file gets a dot.
+
+  | Mark | Meaning |
+  |---|---|
+  | **↓** orange | server has a newer version; sync before editing |
+  | **!** red | conflict; changed on both sides |
+  | **?** red | differs, and there's no record of which is newer |
+  | **↑** green | your change, not uploaded yet |
+  | **+** green | new file, not on the server yet |
 - **Status bar** shows the active file's state. Click it for actions.
 
 | Status | Meaning | Editing |
@@ -53,6 +68,9 @@ Everything else in the SFTP extension (download, upload folder, remote explorer,
 | `sftpGuard.uploadOnSave` | `true` | SFTP Guard uploads after a successful check. Keep `uploadOnSave: false` in sftp.json. |
 | `sftpGuard.pollInterval` | `20` | Seconds between re-checks of open files. `0` turns this off. |
 | `sftpGuard.ignoreLineEndings` | `false` | Treat CRLF and LF as equal. Only needed if one side converts line endings. |
+| `sftpGuard.scanOnStartup` | `true` | Check all files when the project opens |
+| `sftpGuard.scanInterval` | `10` | Minutes between automatic full checks. `0` turns this off. |
+| `sftpGuard.explorerBadges` | `true` | Show ↓ ! ? ↑ + marks in the Explorer and on tabs |
 | `sftpGuard.scanPrune` | `[".git","node_modules"]` | Folder names skipped by *Check All Files* |
 | `sftpGuard.profile` | `""` | Which `profiles` entry to use. Empty means `defaultProfile`. |
 
