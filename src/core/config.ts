@@ -28,7 +28,7 @@ export interface SftpConfig {
   ignoredDirs: string[];
   /** Only sftp.json's own ignore rules (what the SFTP extension would never upload). */
   sftpIgnoreMatcher: Ignore;
-  /** "Never Upload" list + .gitignore: never uploaded by SFTP Guard. */
+  /** Ignore list + .gitignore: never checked or uploaded by SFTP Guard. */
   protectMatcher: Ignore;
   gitignoreCount: number;
   /** Raw index in the sftp.json array (or 0), for editing the file later. */
@@ -49,11 +49,11 @@ export function expandHome(p: string | undefined): string | undefined {
 
 /** Parse sftp.json text into resolved configs for one workspace folder. */
 export interface IgnoreOptions {
-  /** Your "Ignore" list: not checked, still uploaded on save. */
+  /** Your "Ignore" list: not checked and not uploaded. */
   ignore?: string[];
-  /** Your "Never Upload" list: not checked and never uploaded. */
+  /** Older name for the same list (v0.4.0); merged into ignore. */
   neverUpload?: string[];
-  /** Treat files matched by .gitignore files like "Never Upload". */
+  /** Treat files matched by .gitignore files the same way. */
   gitignore?: boolean;
 }
 
@@ -88,7 +88,7 @@ function resolveEntry(entry: any, index: number, isArray: boolean, root: string,
   }
   // protected = never uploaded by SFTP Guard (and not checked)
   const protect = ignore();
-  const never = clean(opts.neverUpload);
+  const never = [...userIgnore, ...clean(opts.neverUpload)];
   if (never.length) protect.add(never);
   const gitPatterns = opts.gitignore ? loadGitignores(contextAbs) : [];
   if (gitPatterns.length) protect.add(gitPatterns);
@@ -116,7 +116,7 @@ function resolveEntry(entry: any, index: number, isArray: boolean, root: string,
     sftpIgnoreMatcher: sftpIg,
     protectMatcher: protect,
     gitignoreCount: gitPatterns.length,
-    ignoredDirs: userIgnore.filter((p) => !/[*?[\]!]/.test(p)).map((p) => p.replace(/^\/+|\/+$/g, '')).filter(Boolean),
+    ignoredDirs: never.filter((p) => !/[*?[\]!]/.test(p)).map((p) => p.replace(/^\/+|\/+$/g, '')).filter(Boolean),
     index,
     isArray,
     profiles: entry.profiles ? Object.keys(entry.profiles) : [],
@@ -149,7 +149,7 @@ export function remotePathFor(cfg: SftpConfig, rel: string): string {
   return path.posix.join(cfg.remotePath, rel);
 }
 
-/** True if SFTP Guard must never upload this file (Never Upload list or .gitignore). */
+/** True if SFTP Guard must not check or upload this path (Ignore list or .gitignore). */
 export function isProtected(cfg: SftpConfig, rel: string): boolean {
   return rel !== '' && cfg.protectMatcher.ignores(rel);
 }

@@ -59,23 +59,22 @@ These numbers come from a test server on Windows, which makes the old method loo
 
 As a safety net, everything is re-hashed once a day (`sftpGuard.deepCheckHours`) and whenever you run **SFTP Guard: Deep Check**. Folders you ignore are skipped on the server before any work happens. The fast check needs GNU `find` and `sha256sum`, which every normal Linux VPS has. On other servers SFTP Guard falls back to the old method on its own.
 
-## Ignoring files: Ignore, Never Upload and .gitignore
+## Ignoring files and folders
 
-You decide what SFTP Guard skips. Both lists start empty.
+**Ignore** means SFTP Guard skips the file or folder completely:
 
-| | Checked? | Uploaded when you save? | Good for |
-|---|---|---|---|
-| **Ignore** | no | yes, as normal (no check) | big or noisy folders: `logs/`, `gallery/`, `uploads/` |
-| **Never Upload** | no | **no**, the save stays on your computer | `config.php`, `.env`, anything with passwords or local settings |
-| **.gitignore** (any folder) | no | **no**, same as Never Upload | read automatically if your project has `.gitignore` files |
+- it isn't checked: no hashes, marks, locks or prompts
+- it isn't uploaded: saves stay on your computer
 
-- **Add:** right-click files or folders in the normal Explorer and choose **SFTP Guard: Ignore (still upload)** or **SFTP Guard: Never Upload**. You can select several first.
+Use it for folders like `logs/` and `gallery/`, and for files like `config.php` or `.env` that must not overwrite the live site. The list starts empty: only what you add is ignored.
+
+- **Add:** right-click files or folders in the normal Explorer and choose **SFTP Guard: Ignore**. You can select several first.
 - **Review or remove:** in the panel, open **…** and choose **Manage Ignored Files**. Untick entries to remove them, or add paths by hand.
-- **By hand:** the settings `sftpGuard.ignore` and `sftpGuard.neverUpload` take paths relative to the project, e.g. `logs/`, `config.php` or `*.log`.
-- **Visible:** Never Upload files show a ⊘ in the Explorer.
-- **Upload deliberately:** to push one anyway, use **SFTP Guard: Upload Once**. It warns you, backs up the server's copy, and leaves the file protected for future saves.
-- **.gitignore:** `.gitignore` files in subfolders only apply inside their own folder, as with Git. Turn this off with `sftpGuard.respectGitignore`.
-- **SFTP extension:** these rules apply to SFTP Guard. If you use the SFTP extension's own upload commands (Upload Folder, Sync), add sensitive files to the `ignore` list in `sftp.json` too.
+- **By hand:** the setting `sftpGuard.ignore` takes paths relative to the project, e.g. `logs/`, `config.php` or `*.log`.
+- **Visible:** ignored files and folders show a ⊘ in the Explorer.
+- **.gitignore:** files listed in `.gitignore` are ignored the same way, including `.gitignore` files in subfolders, which only apply inside their own folder as with Git. Turn this off with `sftpGuard.respectGitignore`.
+- **Upload deliberately:** to push an ignored file anyway, use **SFTP Guard: Upload Once**. It warns you, backs up the server's copy, and the file stays ignored afterwards.
+- **SFTP extension:** these rules apply to SFTP Guard. If you use the SFTP extension's own upload commands (Upload Folder, Sync), add the same paths to the `ignore` list in `sftp.json` too.
 
 ## Team changelog
 

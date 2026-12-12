@@ -81,7 +81,9 @@ class Guard implements vscode.Disposable, ViewModel {
   private view: vscode.TreeView<any>;
   private deco = new GuardDecorations((p) => this.stateOf(p), (p) => {
     const cfg = configForFile(this.allConfigs(), p);
-    return !!cfg && isProtected(cfg, relPath(cfg, p));
+    if (!cfg) return false;
+    const rel = relPath(cfg, p);
+    return isProtected(cfg, rel) || isProtected(cfg, rel + '/');
   });
 
   constructor(private ctx: vscode.ExtensionContext) {
@@ -837,7 +839,6 @@ class Guard implements vscode.Disposable, ViewModel {
     reg('sftpGuard.openSettings', () => vscode.commands.executeCommand('workbench.action.openSettings', '@ext:PaulSamy.sftp-sync-guard'));
     reg('sftpGuard.switchProfile', safe(() => this.switchProfile()));
     reg('sftpGuard.ignorePath', (u?: vscode.Uri, sel?: vscode.Uri[]) => this.ignorePaths('ignore', u, sel).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
-    reg('sftpGuard.neverUploadPath', (u?: vscode.Uri, sel?: vscode.Uri[]) => this.ignorePaths('neverUpload', u, sel).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
     reg('sftpGuard.uploadOnce', (u?: vscode.Uri) => {
       const uri = u instanceof vscode.Uri ? u : vscode.window.activeTextEditor?.document.uri;
       if (uri) this.uploadOnce(uri).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`));
@@ -1038,9 +1039,8 @@ class Guard implements vscode.Disposable, ViewModel {
   }
 
   /**
-   * Saving a file SFTP Guard doesn't check:
-   *  - "Ignore" list: uploaded as normal (just no check), so ignoring never stops uploads;
-   *  - "Never Upload" list / .gitignore: NOT uploaded (passwords, local settings...).
+   * Saving a file SFTP Guard doesn't check because sftp.json's own ignore is not
+   * involved but the user's Ignore list / .gitignore is: those are NOT uploaded.
    */
   private async plainUpload(uri: vscode.Uri) {
     if (uri.scheme !== 'file') return;
@@ -1049,8 +1049,8 @@ class Guard implements vscode.Disposable, ViewModel {
     const rel = relPath(cfg, uri.fsPath);
     if (cfg.sftpIgnoreMatcher.ignores(rel)) return; // sftp.json says never upload
     if (isProtected(cfg, rel)) {
-      this.log(`Not uploaded: ${rel} is protected (Never Upload / .gitignore)`);
-      vscode.window.setStatusBarMessage(`$(shield) Saved locally only: ${path.basename(uri.fsPath)} is never uploaded`, 6000);
+      this.log(`Not uploaded: ${rel} is ${this.protectReason(cfg, rel)}`);
+      vscode.window.setStatusBarMessage(`$(circle-slash) Saved locally only: ${path.basename(uri.fsPath)} is ignored, not uploaded`, 6000);
       if (!this.protectedNoticeShown.has(rel)) {
         this.protectedNoticeShown.add(rel);
         vscode.window.showInformationMessage(
@@ -1071,8 +1071,8 @@ class Guard implements vscode.Disposable, ViewModel {
   private protectedNoticeShown = new Set<string>();
 
   private protectReason(cfg: SftpConfig, rel: string): string {
-    const never = ignore().add(this.settings.neverUpload.map((p) => p.trim().replace(/\\/g, '/')).filter(Boolean));
-    return never.ignores(rel) ? 'on your Never Upload list' : 'in .gitignore';
+    const mine = ignore().add([...this.settings.ignore, ...this.settings.neverUpload].map((p) => p.trim().replace(/\\/g, '/')).filter(Boolean));
+    return mine.ignores(rel) ? 'ignored by SFTP Guard' : 'in .gitignore';
   }
 
   /** Deliberately upload a protected file once (server copy is backed up first). */
@@ -1082,7 +1082,7 @@ class Guard implements vscode.Disposable, ViewModel {
     const rel = relPath(cfg, uri.fsPath);
     const ok = await vscode.window.showWarningMessage(`Upload ${rel} to the server?`, {
       modal: true,
-      detail: `This file is ${this.protectReason(cfg, rel)}, usually because it holds passwords or settings that differ between your computer and the live site. Uploading replaces the server's copy (it is backed up first).`,
+      detail: `This file is ${this.protectReason(cfg, rel)}, so it is normally never uploaded. Uploading replaces the server's copy (it is backed up first). It stays ignored afterwards.`,
     }, 'Upload Once');
     if (ok !== 'Upload Once') return;
     const t: Target = { cfg, rel, remotePath: remotePathFor(cfg, rel) };
@@ -1092,7 +1092,7 @@ class Guard implements vscode.Disposable, ViewModel {
     await this.client(cfg).writeFile(t.remotePath, data);
     this.backup(t, 'uploaded', data, 'protected file, uploaded once');
     await this.recordChange(t, data, remote, old, false);
-    vscode.window.showInformationMessage(`Uploaded ${rel} once. It stays protected for future saves.`);
+    vscode.window.showInformationMessage(`Uploaded ${rel} once. It stays ignored for future saves.`);
   }
 
   /** Explorer right-click: add folders/files to the Ignore or Never Upload list. */
@@ -1110,40 +1110,31 @@ class Guard implements vscode.Disposable, ViewModel {
     if (!add.length) { vscode.window.showInformationMessage('That is outside the folder covered by .vscode/sftp.json.'); return; }
     const list = [...new Set([...this.settings[kind], ...add])];
     await vscode.workspace.getConfiguration('sftpGuard').update(kind, list, vscode.ConfigurationTarget.Workspace);
-    vscode.window.showInformationMessage(kind === 'ignore'
-      ? `SFTP Guard no longer checks ${add.join(', ')} (saves there still upload).`
-      : `SFTP Guard will never upload ${add.join(', ')}. Saves stay on your computer.`);
+    vscode.window.showInformationMessage(`SFTP Guard now ignores ${add.join(', ')}: not checked and not uploaded. Undo with "Manage Ignored Files".`);
   }
 
   private async manageIgnored() {
     const s = this.settings;
-    type It = vscode.QuickPickItem & { add?: 'ignore' | 'neverUpload'; list?: 'ignore' | 'neverUpload' };
+    const current = [...new Set([...s.ignore, ...s.neverUpload])];
+    type It = vscode.QuickPickItem & { add?: boolean };
     const gitInfo = this.allConfigs().reduce((n, c) => n + c.gitignoreCount, 0);
     const items: It[] = [
-      { label: 'Ignore: not checked, still uploaded on save', kind: vscode.QuickPickItemKind.Separator },
-      ...s.ignore.map((p): It => ({ label: p, picked: true, list: 'ignore' })),
-      { label: '$(add) Add to Ignore…', add: 'ignore' },
-      { label: 'Never Upload: not checked, never uploaded', kind: vscode.QuickPickItemKind.Separator },
-      ...s.neverUpload.map((p): It => ({ label: p, picked: true, list: 'neverUpload', description: '$(shield)' })),
-      { label: '$(add) Add to Never Upload…', add: 'neverUpload' },
+      ...current.map((p): It => ({ label: p, picked: true })),
+      { label: '$(add) Add a folder, file or pattern…', add: true },
     ];
     const qp = await vscode.window.showQuickPick(items, {
-      canPickMany: true, title: 'Ignored files (untick to remove)',
-      placeHolder: s.respectGitignore ? `.gitignore is also used as Never Upload (${gitInfo} rule${gitInfo === 1 ? '' : 's'} found).` : '.gitignore is not used (sftpGuard.respectGitignore is off).',
+      canPickMany: true, title: 'Ignored by SFTP Guard: not checked, not uploaded (untick to remove)',
+      placeHolder: s.respectGitignore ? `Files in .gitignore are ignored too (${gitInfo} rule${gitInfo === 1 ? '' : 's'} found).` : '.gitignore is not used (sftpGuard.respectGitignore is off).',
     });
     if (!qp) return;
-    const next = { ignore: qp.filter((i) => i.list === 'ignore').map((i) => i.label), neverUpload: qp.filter((i) => i.list === 'neverUpload').map((i) => i.label) };
-    for (const kind of ['ignore', 'neverUpload'] as const) {
-      if (!qp.some((i) => i.add === kind)) continue;
-      const v = await vscode.window.showInputBox({
-        title: kind === 'ignore' ? 'Ignore (still uploads)' : 'Never Upload',
-        prompt: 'Relative to the project. Examples: logs/   public/gallery/   config.php   *.log', ignoreFocusOut: true,
-      });
-      if (v?.trim()) next[kind].push(v.trim());
+    const next = qp.filter((i) => !i.add).map((i) => i.label);
+    if (qp.some((i) => i.add)) {
+      const v = await vscode.window.showInputBox({ title: 'Ignore', prompt: 'Relative to the project. Examples: logs/   public/gallery/   config.php   *.log', ignoreFocusOut: true });
+      if (v?.trim()) next.push(v.trim());
     }
     const conf = vscode.workspace.getConfiguration('sftpGuard');
-    await conf.update('ignore', [...new Set(next.ignore)], vscode.ConfigurationTarget.Workspace);
-    await conf.update('neverUpload', [...new Set(next.neverUpload)], vscode.ConfigurationTarget.Workspace);
+    await conf.update('ignore', [...new Set(next)], vscode.ConfigurationTarget.Workspace);
+    if (s.neverUpload.length) await conf.update('neverUpload', undefined, vscode.ConfigurationTarget.Workspace);
   }
 
   private async switchProfile() {

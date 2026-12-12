@@ -80,12 +80,13 @@ const ok = (name) => { passed++; console.log('  ✓ ' + name); };
   assert.ok(prot('error.log') && !prot('keep.log'), 'negation works');
   assert.ok(prot('app/cache/x.php') && prot('app/deep/secret.txt') && prot('app/only-here.txt') && !prot('other/secret.txt') && !prot('app/x/only-here.txt'), 'nested .gitignore scoped to its folder');
   assert.ok(prot('config.php') && prot('private/key.pem') && !prot('index.php'), 'Never Upload list');
-  assert.ok(ign('logs/a.txt') && !prot('logs/a.txt'), 'Ignore = not checked but not protected (still uploads)');
+  assert.ok(ign('logs/a.txt') && prot('logs/a.txt') && prot('logs/deep/b.txt'), 'Ignore = not checked AND not uploaded');
+  assert.ok(prot('logs/') && !prot('logs2/x'), 'folder itself matches, similar names do not');
   assert.ok(ign('.env') && ign('config.php'), 'protected files are not checked either');
   const [g2] = parseSftpJson('{"host":"h","username":"u","remotePath":"/r"}', gp, undefined, { gitignore: false });
   assert.ok(!isProtected(g2, '.env'), 'respectGitignore off');
   assert.deepEqual(scopeGitignore('a\n/b\nc/d\n!e\n#x\n', 'sub'), ['sub/**/a', 'sub/b', 'sub/c/d', '!sub/**/e']);
-  ok('Ignore vs Never Upload vs .gitignore (nested, negation, scoping)');
+  ok('Ignore list, old Never Upload list and .gitignore: not checked, not uploaded (nested, negation, scoping)');
 
   const server = await start({ port: PORT, user: 'dev', password: 'devpass' });
   const logs = [];

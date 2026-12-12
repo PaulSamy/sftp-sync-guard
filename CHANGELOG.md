@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- **Ignore now skips checking and uploading.** Right-click → **SFTP Guard: Ignore** works for folders like logs and gallery and for files like config.php. Ignored files and folders show ⊘. The separate "Never Upload" option is merged into it, and anything already on that list is treated as ignored. **Upload Once** pushes an ignored file deliberately.
+
 ## 0.4.0
 
 - **Much faster full check.** The server sends one listing of file sizes and timestamps, so no file contents are read. Only new or changed files are hashed, and everything else reuses the last hash. If nothing changed, nothing is read. On ~3,000 files plus 91 MB of images, a check went from 28.9 s to 0.22 s. A deep re-hash runs once a day, or on demand with **Deep Check**.
