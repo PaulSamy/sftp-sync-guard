@@ -5,7 +5,7 @@ import * as path from 'path';
 import * as jsonc from 'jsonc-parser';
 import ignore from 'ignore';
 import { isProtected } from './core/config';
-import { SftpConfig, parseSftpJson, configForFile, relPath, isIgnored, remotePathFor } from './core/config';
+import { SftpConfig, parseSftpJson, configForFile, relPath, isIgnored, remotePathFor, windowsNameProblem } from './core/config';
 import { RemoteClient, Credentials, hashLocalTree } from './core/remote';
 import { Updater } from './updater';
 import { SyncProgress } from './progressPanel';
@@ -89,7 +89,7 @@ class Guard implements vscode.Disposable, ViewModel {
   private teamStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 49);
   private changed = new vscode.EventEmitter<void>();
   readonly onDidChange = this.changed.event;
-  private scan?: { rows: Row[]; total: number; at: number };
+  private scan?: { rows: Row[]; total: number; at: number; badNames: string[] };
   private scanning?: Promise<void>;
   /** The running check's progress page (filled in later if someone asks to see it). */
   private scanPage?: ScanPage;
@@ -963,18 +963,19 @@ class Guard implements vscode.Disposable, ViewModel {
       .then(() => {
         const prog = holder.p;
         if (!prog || !this.scan) return;
-        const n = this.scan.rows.length;
-        prog.finish(n ? `${n} of ${this.scan.total} files differ from the server. See the SFTP Guard panel.` : `All ${this.scan.total} files match the server.`);
+        const n = this.scan.rows.length, bad = this.scan.badNames.length;
+        const badNote = bad ? ` ${bad} server file${bad === 1 ? ' was' : 's were'} skipped: ${bad === 1 ? 'its name isn\'t' : 'their names aren\'t'} allowed on Windows (details in the SFTP Guard output).` : '';
+        prog.finish((n ? `${n} of ${this.scan.total} files differ from the server. See the SFTP Guard panel.` : `All ${this.scan.total} files match the server.`) + badNote);
       })
       .catch((e) => {
         if (holder.stop?.signal.aborted) {
           this.log('Check all stopped.');
-          holder.p?.finish('Check stopped. Nothing was changed; the panel still shows the previous result.', false);
+          holder.p?.finish('Check stopped. Nothing was changed; the panel still shows the previous result.', 'stopped');
           return;
         }
         this.log(`Check all failed: ${e.message}`);
         if (manual) vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`);
-        holder.p?.finish(`Check failed: ${e.message}`, false);
+        holder.p?.finish(`Check failed: ${e.message}`, 'failed');
       })
       .finally(() => {
         this.scanning = undefined; this.scanPage = undefined;
@@ -1031,6 +1032,7 @@ class Guard implements vscode.Disposable, ViewModel {
     if (!cfgs.length) { vscode.window.showInformationMessage('No SFTP config found in .vscode/sftp.json.'); return; }
     const s = this.settings;
     const rows: Row[] = [];
+    const badNames: string[] = []; // server files Windows can't store (e.g. ':' in the name)
     let total = 0;
 
     await vscode.window.withProgress({ location: { viewId: 'sftpGuard.status' } }, async () => {
@@ -1045,6 +1047,10 @@ class Guard implements vscode.Disposable, ViewModel {
         }
         const keys = new Set([...local.keys(), ...remote.keys()]);
         for (const rel of keys) {
+          if (process.platform === 'win32' && !local.has(rel)) {
+            const why = windowsNameProblem(rel);
+            if (why) { badNames.push(`${rel} (${why})`); continue; }
+          }
           total++;
           const t: Target = { cfg, rel, remotePath: remotePathFor(cfg, rel) };
           const l = local.get(rel) ?? null, r = remote.get(rel) ?? null;
@@ -1055,10 +1061,15 @@ class Guard implements vscode.Disposable, ViewModel {
       }
     });
 
-    this.scan = { rows, total, at: Date.now() };
+    this.scan = { rows, total, at: Date.now(), badNames };
     this.pruneBackups();
     this.refreshTeam(true);
     this.log(`Check all: ${total} files, ${rows.length} out of sync`);
+    if (badNames.length) {
+      this.log(`  ${badNames.length} server file${badNames.length === 1 ? ' has a name' : 's have names'} Windows can't use, so ${badNames.length === 1 ? 'it is' : 'they are'} left out of the check and can't be downloaded here:`);
+      for (const b of badNames.slice(0, 10)) this.log(`    ${b}`);
+      if (badNames.length > 10) this.log(`    … and ${badNames.length - 10} more`);
+    }
     for (const r of rows) this.log(`  ${r.state.padEnd(15)} ${r.t.rel}`);
     this.checkVisible();
   }
@@ -1225,6 +1236,8 @@ class Guard implements vscode.Disposable, ViewModel {
             const via = await this.pooled(r.t.cfg, w, pools);
             prog.report({ message: r.t.rel });
             try {
+              const bad = kind === 'download' && process.platform === 'win32' && !fs.existsSync(r.uri.fsPath) ? windowsNameProblem(r.t.rel) : undefined;
+              if (bad) throw new Error(`Windows doesn't allow ${bad} in a file name`);
               const b = await this.fileLock(r.uri.fsPath, () => work(r, via));
               done++;
               page?.step(r.t.rel, b);
@@ -1242,12 +1255,12 @@ class Guard implements vscode.Disposable, ViewModel {
       if (this.bulkStop === ac) this.bulkStop = undefined;
     }
     const verb = kind === 'download' ? 'Downloaded' : 'Uploaded', where = kind === 'download' ? 'from the server' : 'to the server';
-    let msg: string, ok = true;
-    if (ac.signal.aborted) { ok = false; msg = `Stopped. ${verb} ${done} of ${n} files ${where}; the others were not touched.`; }
-    else if (failed.length) { ok = false; msg = `${verb} ${done} of ${n} files. ${failed.length} failed: ${failed.slice(0, 3).join(', ')}${failed.length > 3 ? ', …' : ''} (details in the SFTP Guard output).`; }
+    let msg: string, status: 'ok' | 'stopped' | 'errors' = 'ok';
+    if (ac.signal.aborted) { status = 'stopped'; msg = `Stopped. ${verb} ${done} of ${n} files ${where}; the others were not touched.`; }
+    else if (failed.length) { status = 'errors'; msg = `${verb} ${done} of ${n} files. ${failed.length} failed: ${failed.slice(0, 3).join(', ')}${failed.length > 3 ? ', …' : ''} (details in the SFTP Guard output).`; }
     else msg = `${verb} ${files} ${where}.`;
-    if (page) page.finish(msg, ok);
-    else if (ok) vscode.window.showInformationMessage(msg);
+    if (page) page.finish(msg, status);
+    else if (status === 'ok') vscode.window.showInformationMessage(msg);
     else vscode.window.showWarningMessage(msg);
   }
 

@@ -152,11 +152,13 @@ export class SyncProgress {
     this.post({ type: 'progress', done: this.done, total: this.total, file: this.file, bytes: this.bytes, elapsed: Date.now() - this.started });
   }
 
-  finish(summary: string, ok = true) {
+  /** End the page. `status` picks the line under the bar: All done / Stopped / Some files failed / Failed. */
+  finish(summary: string, status: 'ok' | 'stopped' | 'errors' | 'failed' = 'ok') {
+    const ok = status === 'ok';
     if (this.pending) { clearTimeout(this.pending); this.pending = undefined; }
     this.sendProgress();
     const autoClose = vscode.workspace.getConfiguration('sftpGuard').get<number>('progressAutoCloseSeconds', 3);
-    this.doneMsg = { type: 'done', ok, summary, elapsed: Date.now() - this.started, autoClose: ok ? autoClose : 0 };
+    this.doneMsg = { type: 'done', ok, status, summary, elapsed: Date.now() - this.started, autoClose: ok ? autoClose : 0 };
     this.post(this.doneMsg);
   }
 
@@ -350,7 +352,7 @@ function html(nonce: string): string {
       root.classList.remove('indet'); root.classList.add('finished', m.ok ? 'ok' : 'bad');
       target = 100; requestAnimationFrame(animate);
       $('sEta').textContent = dur(m.elapsed).replace(' s', ' s') ; $('sEta').nextElementSibling.textContent = 'took';
-      $('summary').textContent = m.summary; $('file').textContent = m.ok ? 'All done.' : 'Stopped.';
+      $('summary').textContent = m.summary; $('file').textContent = ({ ok: 'All done.', stopped: 'Stopped.', errors: 'Some files failed.', failed: 'Failed.' })[m.status] || (m.ok ? 'All done.' : 'Stopped.');
       if (m.autoClose > 0) {
         const btn = $('close');
         btn.style.setProperty('--close-ms', (m.autoClose * 1000) + 'ms');

@@ -149,6 +149,23 @@ export function remotePathFor(cfg: SftpConfig, rel: string): string {
   return path.posix.join(cfg.remotePath, rel);
 }
 
+const WIN_BAD_CHAR = /[<>:"|?*\\\x00-\x1f]/;
+const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\.|$)/i;
+
+/**
+ * Why a server path can't be saved on Windows (e.g. "2a09:bac1::61.txt" has ':'), or undefined
+ * if it can. Linux allows these names; Windows refuses to create them.
+ */
+export function windowsNameProblem(rel: string): string | undefined {
+  for (const part of rel.split('/')) {
+    const bad = part.match(WIN_BAD_CHAR);
+    if (bad) return bad[0] < ' ' ? 'a control character' : `"${bad[0]}"`;
+    if (/[. ]$/.test(part)) return 'a name ending in a dot or space';
+    if (WIN_RESERVED.test(part)) return `the reserved name ${part.split('.')[0].toUpperCase()}`;
+  }
+  return undefined;
+}
+
 /** True if SFTP Guard must not check or upload this path (Ignore list or .gitignore). */
 export function isProtected(cfg: SftpConfig, rel: string): boolean {
   return rel !== '' && cfg.protectMatcher.ignores(rel);

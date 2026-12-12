@@ -15,6 +15,22 @@ try {
     assert.ok(!c.isProtected(cfg, r), `${r} should upload`);
   }
   console.log('All file-type ignore checks passed.');
+
+  // Server names Windows can't store
+  const w = c.windowsNameProblem;
+  assert.strictEqual(w('coldroom/tracks/old/2a09:bac1:2780:cc0::46b:61.txt'), '":"');
+  assert.strictEqual(w('a/what?.txt'), '"?"');
+  assert.strictEqual(w('a/back\\slash.txt'), '"\\"');
+  assert.strictEqual(w('a/tab\there'), 'a control character');
+  assert.strictEqual(w('dir./file.txt'), 'a name ending in a dot or space');
+  assert.strictEqual(w('a/file.txt '), 'a name ending in a dot or space');
+  assert.strictEqual(w('logs/con.txt'), 'the reserved name CON');
+  assert.strictEqual(w('NUL'), 'the reserved name NUL');
+  assert.strictEqual(w('lpt1.log'), 'the reserved name LPT1');
+  for (const ok of ['index.php', 'assets/.htaccess', 'console.log', 'a/b/c-d_e (1).txt', 'nullable.php', 'com10.txt', 'ملف.txt']) {
+    assert.strictEqual(w(ok), undefined, `${ok} should be allowed`);
+  }
+  console.log('All Windows file-name checks passed.');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
 }

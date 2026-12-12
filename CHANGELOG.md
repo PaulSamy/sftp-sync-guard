@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.7
+
+- **Server files Windows can't store are skipped.** Linux allows names like `2a09:bac1::61.txt` (with `:`), but Windows can't create them, so they used to fail on every Download all and show up after every check. Checks now leave them out, and the check page and the SFTP Guard output say how many were skipped and why.
+- The progress page no longer says "Stopped." when you didn't stop anything. It now says "Some files failed." when some transfers failed, and "Failed." when a check fails.
+
 ## 0.5.6
 
 - **Check progress counts the listing too.** Both sides are listed at the same time, measured against the file counts from the previous check, so the ring moves during the part that takes most of the time on big projects. The first check ever shows a live "N found" count. The page now shows how many files were compared instead of "0 files".
