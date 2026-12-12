@@ -209,7 +209,7 @@
         "sftpGuard.checkForUpdates": {
           "type": "boolean",
           "default": true,
-          "description": "Check GitHub Releases for a new version once a day."
+          "description": "Check GitHub Releases for a new version every time VS Code starts, then every 6 hours while it stays open."
         },
         "sftpGuard.updateRepo": {
           "type": "string",

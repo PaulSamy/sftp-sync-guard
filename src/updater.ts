@@ -42,11 +42,11 @@ export class Updater {
     ];
   }
 
-  /** Called at startup and hourly: checks GitHub at most every 6 hours. */
-  async autoCheck() {
+  /** Always checks when VS Code starts; after that, hourly ticks check GitHub at most every 6 hours. */
+  async autoCheck(startup = false) {
     if (!vscode.workspace.getConfiguration('sftpGuard').get<boolean>('checkForUpdates', true)) return;
     const last = this.ctx.globalState.get<number>(LAST_CHECK, 0);
-    if (Date.now() - last < EVERY) return;
+    if (!startup && Date.now() - last < EVERY) return;
     await this.check(false);
   }
 

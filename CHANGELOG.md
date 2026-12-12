@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2
+
+- Checks for updates every time VS Code starts, not only when 6 hours have passed since the last check. While VS Code stays open it still re-checks every 6 hours.
+
 ## 0.5.1
 
 - **Download all / Upload all on "Different" and "Both changed".** These groups had no group buttons, so files with no sync record (common the first time) had to be synced one by one. Both buttons now appear there, with one confirmation for the whole group. Every replaced copy is backed up first.

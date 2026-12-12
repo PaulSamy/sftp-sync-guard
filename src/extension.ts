@@ -38,7 +38,7 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(guard);
   const updater = new Updater(context, (m) => guard?.logLine(m));
   context.subscriptions.push(...updater.register());
-  setTimeout(() => updater.autoCheck(), 10000);
+  setTimeout(() => updater.autoCheck(true), 10000); // every start
   const updTimer = setInterval(() => updater.autoCheck(), 60 * 60 * 1000);
   context.subscriptions.push({ dispose: () => clearInterval(updTimer) });
 }
