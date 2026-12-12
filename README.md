@@ -59,15 +59,23 @@ These numbers come from a test server on Windows, which makes the old method loo
 
 As a safety net, everything is re-hashed once a day (`sftpGuard.deepCheckHours`) and whenever you run **SFTP Guard: Deep Check**. Folders you ignore are skipped on the server before any work happens. The fast check needs GNU `find` and `sha256sum`, which every normal Linux VPS has. On other servers SFTP Guard falls back to the old method on its own.
 
-## Ignoring folders
+## Ignoring files: Ignore, Never Upload and .gitignore
 
-You decide what SFTP Guard skips. Nothing is ignored by default except `.git`, `node_modules`, `.vscode`, and whatever your sftp.json already ignores.
+You decide what SFTP Guard skips. Both lists start empty.
 
-- **Add a folder:** right-click it in the Explorer and choose **SFTP Guard: Ignore**. You can select several first.
-- **Review or remove:** in the panel, open **…** and choose **Manage Ignored Folders**. Untick an entry to stop ignoring it, or add a path or pattern by hand.
-- **Edit by hand:** the list is the `sftpGuard.ignore` setting, with paths relative to the project, e.g. `logs/`, `public/gallery/` or `*.log`.
+| | Checked? | Uploaded when you save? | Good for |
+|---|---|---|---|
+| **Ignore** | no | yes, as normal (no check) | big or noisy folders: `logs/`, `gallery/`, `uploads/` |
+| **Never Upload** | no | **no**, the save stays on your computer | `config.php`, `.env`, anything with passwords or local settings |
+| **.gitignore** (any folder) | no | **no**, same as Never Upload | read automatically if your project has `.gitignore` files |
 
-Ignored files get no checks, marks, locks or prompts. Saving one still uploads it as usual, just without the server check, so ignoring a folder never stops your uploads.
+- **Add:** right-click files or folders in the normal Explorer and choose **SFTP Guard: Ignore (still upload)** or **SFTP Guard: Never Upload**. You can select several first.
+- **Review or remove:** in the panel, open **…** and choose **Manage Ignored Files**. Untick entries to remove them, or add paths by hand.
+- **By hand:** the settings `sftpGuard.ignore` and `sftpGuard.neverUpload` take paths relative to the project, e.g. `logs/`, `config.php` or `*.log`.
+- **Visible:** Never Upload files show a ⊘ in the Explorer.
+- **Upload deliberately:** to push one anyway, use **SFTP Guard: Upload Once**. It warns you, backs up the server's copy, and leaves the file protected for future saves.
+- **.gitignore:** `.gitignore` files in subfolders only apply inside their own folder, as with Git. Turn this off with `sftpGuard.respectGitignore`.
+- **SFTP extension:** these rules apply to SFTP Guard. If you use the SFTP extension's own upload commands (Upload Folder, Sync), add sensitive files to the `ignore` list in `sftp.json` too.
 
 ## Team changelog
 
@@ -177,7 +185,7 @@ The log is in **Output → SFTP Guard**.
 
 ## Updates
 
-Once a day the extension checks this repo's latest GitHub Release. When there's a newer version, you get **Install update / Release notes / Skip this version**. Install downloads the `.vsix`, installs it, and offers to reload VS Code.
+The extension checks this repo's latest GitHub Release when VS Code starts, then every 6 hours while it stays open. When there's a newer version, you get **Install update / Release notes / Skip this version**. Install downloads the `.vsix`, installs it, and offers to reload VS Code.
 
 - Check right away: **SFTP Guard: Check for Updates**.
 - **Private repo:** each person runs **SFTP Guard: Set GitHub Token** once and pastes a fine-grained token with *Contents: read* on this repo. The token is kept in VS Code's secret storage and is only sent to `api.github.com`.

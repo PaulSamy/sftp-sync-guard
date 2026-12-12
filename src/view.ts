@@ -198,13 +198,16 @@ export class GuardDecorations implements vscode.FileDecorationProvider {
   private emitter = new vscode.EventEmitter<vscode.Uri | vscode.Uri[] | undefined>();
   readonly onDidChangeFileDecorations = this.emitter.event;
 
-  constructor(private stateOf: (fsPath: string) => SyncState | undefined) {}
+  constructor(private stateOf: (fsPath: string) => SyncState | undefined, private isProtected: (fsPath: string) => boolean = () => false) {}
 
   refresh() { this.emitter.fire(undefined); }
 
   provideFileDecoration(uri: vscode.Uri): vscode.FileDecoration | undefined {
     if (uri.scheme !== 'file') return;
     if (!vscode.workspace.getConfiguration('sftpGuard').get<boolean>('explorerBadges', true)) return;
+    if (this.isProtected(uri.fsPath)) {
+      return new vscode.FileDecoration('⊘', 'SFTP Guard: never uploaded (Never Upload list or .gitignore)', new vscode.ThemeColor('disabledForeground'));
+    }
     const state = this.stateOf(uri.fsPath);
     const d = state && DECO[state];
     if (!d) return;

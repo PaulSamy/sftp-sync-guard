@@ -28,6 +28,9 @@ export interface SftpConfig {
   ignoredDirs: string[];
   /** Only sftp.json's own ignore rules (what the SFTP extension would never upload). */
   sftpIgnoreMatcher: Ignore;
+  /** "Never Upload" list + .gitignore: never uploaded by SFTP Guard. */
+  protectMatcher: Ignore;
+  gitignoreCount: number;
   /** Raw index in the sftp.json array (or 0), for editing the file later. */
   index: number;
   isArray: boolean;
@@ -45,15 +48,24 @@ export function expandHome(p: string | undefined): string | undefined {
 }
 
 /** Parse sftp.json text into resolved configs for one workspace folder. */
-export function parseSftpJson(text: string, workspaceRoot: string, profileOverride?: string, extraIgnore: string[] = []): SftpConfig[] {
+export interface IgnoreOptions {
+  /** Your "Ignore" list: not checked, still uploaded on save. */
+  ignore?: string[];
+  /** Your "Never Upload" list: not checked and never uploaded. */
+  neverUpload?: string[];
+  /** Treat files matched by .gitignore files like "Never Upload". */
+  gitignore?: boolean;
+}
+
+export function parseSftpJson(text: string, workspaceRoot: string, profileOverride?: string, opts: IgnoreOptions = {}): SftpConfig[] {
   const errors: jsonc.ParseError[] = [];
   const raw = jsonc.parse(text, errors, { allowTrailingComma: true });
   if (errors.length || raw == null) throw new Error('Could not parse .vscode/sftp.json');
   const list: any[] = Array.isArray(raw) ? raw : [raw];
-  return list.map((entry, index) => resolveEntry(entry, index, Array.isArray(raw), workspaceRoot, profileOverride, extraIgnore));
+  return list.map((entry, index) => resolveEntry(entry, index, Array.isArray(raw), workspaceRoot, profileOverride, opts));
 }
 
-function resolveEntry(entry: any, index: number, isArray: boolean, root: string, profileOverride?: string, extraIgnore: string[] = []): SftpConfig {
+function resolveEntry(entry: any, index: number, isArray: boolean, root: string, profileOverride: string | undefined, opts: IgnoreOptions): SftpConfig {
   let cfg: any = { ...entry };
   const profileName = profileOverride || entry.defaultProfile;
   const usedProfile = entry.profiles && profileName && entry.profiles[profileName] ? profileName as string : undefined;
@@ -67,12 +79,20 @@ function resolveEntry(entry: any, index: number, isArray: boolean, root: string,
   if (Array.isArray(cfg.ignore)) ig.add(cfg.ignore);
   const sftpIg = ignore().add(DEFAULT_IGNORE);
   if (Array.isArray(cfg.ignore)) sftpIg.add(cfg.ignore);
-  const userIgnore = extraIgnore.map((p) => p.trim().replace(/\\/g, '/')).filter(Boolean);
+  const clean = (l?: string[]) => (l ?? []).map((p) => p.trim().replace(/\\/g, '/')).filter(Boolean);
+  const userIgnore = clean(opts.ignore);
   if (userIgnore.length) ig.add(userIgnore);
   if (cfg.ignoreFile) {
     const f = path.resolve(root, expandHome(cfg.ignoreFile)!);
-    if (fs.existsSync(f)) ig.add(fs.readFileSync(f, 'utf8'));
+    if (fs.existsSync(f)) { const t = fs.readFileSync(f, 'utf8'); ig.add(t); sftpIg.add(t); }
   }
+  // protected = never uploaded by SFTP Guard (and not checked)
+  const protect = ignore();
+  const never = clean(opts.neverUpload);
+  if (never.length) protect.add(never);
+  const gitPatterns = opts.gitignore ? loadGitignores(contextAbs) : [];
+  if (gitPatterns.length) protect.add(gitPatterns);
+  ig.add(never).add(gitPatterns);
 
   const protocol = (cfg.protocol || 'sftp').toLowerCase();
   const port = Number(cfg.port || (protocol === 'ftp' ? 21 : 22));
@@ -94,6 +114,8 @@ function resolveEntry(entry: any, index: number, isArray: boolean, root: string,
     connectTimeout: Number(cfg.connectTimeout || 10000),
     ignoreMatcher: ig,
     sftpIgnoreMatcher: sftpIg,
+    protectMatcher: protect,
+    gitignoreCount: gitPatterns.length,
     ignoredDirs: userIgnore.filter((p) => !/[*?[\]!]/.test(p)).map((p) => p.replace(/^\/+|\/+$/g, '')).filter(Boolean),
     index,
     isArray,
@@ -125,4 +147,49 @@ export function isIgnored(cfg: SftpConfig, rel: string): boolean {
 
 export function remotePathFor(cfg: SftpConfig, rel: string): string {
   return path.posix.join(cfg.remotePath, rel);
+}
+
+/** True if SFTP Guard must never upload this file (Never Upload list or .gitignore). */
+export function isProtected(cfg: SftpConfig, rel: string): boolean {
+  return rel !== '' && cfg.protectMatcher.ignores(rel);
+}
+
+const SKIP_WALK = new Set(['.git', 'node_modules', 'vendor']);
+
+/**
+ * Collect patterns from every .gitignore under root (nested ones are scoped to
+ * their own folder, like git does), as patterns relative to root.
+ */
+export function loadGitignores(root: string, maxDirs = 5000): string[] {
+  const out: string[] = [];
+  const queue: string[] = [''];
+  let seen = 0;
+  while (queue.length && seen < maxDirs) {
+    const rel = queue.shift()!;
+    seen++;
+    let ents: fs.Dirent[];
+    try { ents = fs.readdirSync(path.join(root, rel), { withFileTypes: true }); } catch { continue; }
+    if (ents.some((e) => e.isFile() && e.name === '.gitignore')) {
+      try { out.push(...scopeGitignore(fs.readFileSync(path.join(root, rel, '.gitignore'), 'utf8'), rel)); } catch { /* unreadable */ }
+    }
+    for (const e of ents) if (e.isDirectory() && !SKIP_WALK.has(e.name)) queue.push(rel ? `${rel}/${e.name}` : e.name);
+  }
+  return out;
+}
+
+/** Rewrite one .gitignore's lines so they apply relative to the project root. */
+export function scopeGitignore(text: string, dir: string): string[] {
+  const out: string[] = [];
+  for (let line of text.split(/\r?\n/)) {
+    line = line.replace(/\s+$/, '');
+    if (!line || line.startsWith('#')) continue;
+    let neg = '';
+    if (line.startsWith('!')) { neg = '!'; line = line.slice(1); }
+    if (!dir) { out.push(neg + line); continue; }
+    const body = line.replace(/\/$/, '');
+    if (line.startsWith('/')) out.push(`${neg}${dir}${line}`);
+    else if (body.includes('/')) out.push(`${neg}${dir}/${line}`);
+    else out.push(`${neg}${dir}/**/${line}`);
+  }
+  return out;
 }

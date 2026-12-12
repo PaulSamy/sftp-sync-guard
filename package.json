@@ -141,12 +141,8 @@
         "icon": "$(account)"
       },
       {
-        "command": "sftpGuard.ignorePath",
-        "title": "SFTP Guard: Ignore"
-      },
-      {
         "command": "sftpGuard.manageIgnored",
-        "title": "Manage Ignored Folders",
+        "title": "Manage Ignored Files",
         "category": "SFTP Guard",
         "icon": "$(eye-closed)"
       },
@@ -155,6 +151,19 @@
         "title": "Deep Check (Re-hash Every File)",
         "category": "SFTP Guard",
         "icon": "$(search-fuzzy)"
+      },
+      {
+        "command": "sftpGuard.ignorePath",
+        "title": "SFTP Guard: Ignore (still upload)"
+      },
+      {
+        "command": "sftpGuard.neverUploadPath",
+        "title": "SFTP Guard: Never Upload"
+      },
+      {
+        "command": "sftpGuard.uploadOnce",
+        "title": "Upload Once (Protected File)",
+        "category": "SFTP Guard"
       }
     ],
     "configuration": {
@@ -271,13 +280,26 @@
             "type": "string"
           },
           "default": [],
-          "markdownDescription": "Folders and files you want SFTP Guard to skip: no hash checks, Explorer marks, locks or prompts. Saving a file in one still uploads it as normal, just without the server check. Paths are relative to the project, e.g. `logs/` or `public/gallery/`, and wildcards like `*.log` work too. Empty by default. Tip: right-click a folder in the Explorer → **SFTP Guard: Ignore**."
+          "markdownDescription": "Folders and files SFTP Guard should **not check**: no hashes, Explorer marks, locks or prompts. Saving one still uploads it as normal, just without the server check. For files that must never be uploaded, use **Never Upload** instead. Paths are relative to the project, e.g. `logs/` or `public/gallery/`, and wildcards like `*.log` work too. Empty by default. Tip: right-click in the Explorer → **SFTP Guard: Ignore**."
         },
         "sftpGuard.deepCheckHours": {
           "type": "number",
           "default": 24,
           "minimum": 0,
           "description": "The quick check skips files whose size and timestamps did not change. Every this many hours it re-hashes every file anyway, as a safety net (0 = never automatically; use \"Deep Check\")."
+        },
+        "sftpGuard.neverUpload": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Files and folders SFTP Guard must **never upload**, e.g. `config.php`, `.env`, `private/`. They are not checked either, and saves stay on your computer. Empty by default. Tip: right-click in the Explorer → **SFTP Guard: Never Upload**. To push one deliberately, use **SFTP Guard: Upload Once**."
+        },
+        "sftpGuard.respectGitignore": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Treat files matched by `.gitignore` (in any folder of the project) like **Never Upload**: not checked and never uploaded by SFTP Guard."
         }
       }
     },
@@ -482,12 +504,20 @@
         {
           "command": "sftpGuard.ignorePath",
           "when": "false"
+        },
+        {
+          "command": "sftpGuard.neverUploadPath",
+          "when": "false"
         }
       ],
       "explorer/context": [
         {
           "command": "sftpGuard.ignorePath",
           "group": "7_modification@9"
+        },
+        {
+          "command": "sftpGuard.neverUploadPath",
+          "group": "7_modification@10"
         }
       ]
     }

@@ -10,7 +10,7 @@ import { fetchFollow } from './core/http';
 const TOKEN_KEY = 'sftpGuard.githubToken';
 const LAST_CHECK = 'sftpGuard.lastUpdateCheck';
 const SKIPPED = 'sftpGuard.skippedVersion';
-const DAY = 24 * 60 * 60 * 1000;
+const EVERY = 6 * 60 * 60 * 1000; // check for a new version every 6 hours
 
 interface Release { tag_name: string; name: string; html_url: string; body?: string; assets: { name: string; url: string }[]; }
 
@@ -42,11 +42,11 @@ export class Updater {
     ];
   }
 
-  /** Called on startup: checks at most once a day. */
+  /** Called at startup and hourly: checks GitHub at most every 6 hours. */
   async autoCheck() {
     if (!vscode.workspace.getConfiguration('sftpGuard').get<boolean>('checkForUpdates', true)) return;
     const last = this.ctx.globalState.get<number>(LAST_CHECK, 0);
-    if (Date.now() - last < DAY) return;
+    if (Date.now() - last < EVERY) return;
     await this.check(false);
   }
 
