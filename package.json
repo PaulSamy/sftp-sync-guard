@@ -2,7 +2,7 @@
   "name": "sftp-sync-guard",
   "displayName": "SFTP Sync Guard",
   "description": "Hash-checks your files against the server before you edit or upload, so teammates don't overwrite each other. Works alongside the SFTP extension and reads the same .vscode/sftp.json.",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "publisher": "PaulSamy",
   "license": "MIT",
   "engines": {
