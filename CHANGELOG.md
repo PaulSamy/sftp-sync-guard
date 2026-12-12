@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.5
+
+- **Checking all files shows real progress.** It first lists both sides (quick, no contents read), works out exactly which files need hashing and how big they are, then hashes the server side and this PC at the same time in batches. The ring moves by size up to 100%, and the page shows files done of the total and MB checked of the total. Before, it sat at 0% until done.
+- The progress page also opens for the first check after VS Code starts, not only when you click Check All. Clicking Check All while a background check is running puts the page on that check instead of hiding it. Checks every few minutes in the background still never open it.
+- **Download size.** "Teammate changed", "Different" and "Both changed" show how much Download all would bring down (e.g. `60 · 300 MB`). The confirmation and the progress page show it too (35 MB of 300 MB). If the drive doesn't have room, the download is stopped before it starts, with a clear message.
+
 ## 0.5.4
 
 - **Update checks survive network hiccups.** A check that can't reach GitHub now retries, and if api.github.com keeps failing it uses github.com instead (latest release, release notes and the .vsix download). Before, one dropped connection gave "update check failed: timeout".

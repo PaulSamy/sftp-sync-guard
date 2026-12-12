@@ -4,7 +4,16 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import { SyncState, STATE_LABEL } from './core/state';
 
-export interface ViewRow { uri: vscode.Uri; rel: string; state: SyncState | 'offline' | 'checking'; }
+export interface ViewRow { uri: vscode.Uri; rel: string; state: SyncState | 'offline' | 'checking'; /** server file size, when known */ size?: number; }
+
+/** 1536 -> "1.5 KB", 314572800 -> "300 MB". */
+export function formatSize(b: number): string {
+  if (b < 1024) return `${b} B`;
+  const u = ['KB', 'MB', 'GB', 'TB'];
+  let v = b / 1024, i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${u[i]}`;
+}
 export interface ViewServer { key: string; label: string; remotePath: string; connected: boolean; error?: string; profile?: string; profiles: string[]; }
 export interface ViewModel {
   readonly onDidChange: vscode.Event<void>;
@@ -137,6 +146,15 @@ export class GuardTreeProvider implements vscode.TreeDataProvider<Node> {
         const it = new vscode.TreeItem(g.label, vscode.TreeItemCollapsibleState.Expanded);
         it.id = `group:${n.id}`;
         it.description = String(n.rows.length);
+        // Groups that can be downloaded: show how much "Download all" would bring down.
+        if (n.id === 'incoming' || n.id === 'unknown' || n.id === 'conflicts') {
+          const sized = n.rows.filter((r) => r.size !== undefined);
+          const bytes = sized.reduce((a, r) => a + (r.size ?? 0), 0);
+          if (sized.length && bytes > 0) {
+            it.description += ` · ${formatSize(bytes)}`;
+            it.tooltip = `${g.hint}\n\nDownload all: ${formatSize(bytes)} from the server${sized.length < n.rows.length ? ' (size of some files unknown)' : ''}.`;
+          }
+        }
         it.tooltip = g.hint;
         it.iconPath = new vscode.ThemeIcon(g.icon, new vscode.ThemeColor(g.color));
         it.contextValue = `group-${n.id}`;

@@ -9,6 +9,7 @@ import { SftpConfig, parseSftpJson, configForFile, relPath, isIgnored, remotePat
 import { RemoteClient, Credentials, hashLocalTree } from './core/remote';
 import { Updater } from './updater';
 import { SyncProgress } from './progressPanel';
+import { formatSize } from './view';
 import { KeyedQueue } from './core/queue';
 import { ChangeEntry, parseChangelog, lineStats, renderChangelog } from './core/changelog';
 import { TeamChangesProvider, BackupsProvider, TeamRow, HistoryRow } from './panels';
@@ -30,7 +31,9 @@ interface FileInfo {
 }
 
 interface Target { cfg: SftpConfig; rel: string; remotePath: string; }
-type Row = { t: Target; state: SyncState; uri: vscode.Uri; rel: string };
+type Row = { t: Target; state: SyncState; uri: vscode.Uri; rel: string; size?: number };
+/** A running check's progress page (may be attached later) and what it knows so far. */
+type ScanPage = { p?: SyncProgress; scope?: { files: number; bytes: number }; done?: { files: number; bytes: number; rel: string } };
 
 let guard: Guard | undefined;
 
@@ -81,6 +84,8 @@ class Guard implements vscode.Disposable, ViewModel {
   readonly onDidChange = this.changed.event;
   private scan?: { rows: Row[]; total: number; at: number };
   private scanning?: Promise<void>;
+  /** The running check's progress page (filled in later if someone asks to see it). */
+  private scanPage?: ScanPage;
   private serverErr = new Map<string, string>();
   private tree: GuardTreeProvider;
   private view: vscode.TreeView<any>;
@@ -116,7 +121,7 @@ class Guard implements vscode.Disposable, ViewModel {
         this.restartPolling();
       }),
       vscode.workspace.onDidCloseTextDocument(() => this.fire()),
-      this.view.onDidChangeVisibility((e) => { if (e.visible && !this.scan && !this.scanning && this.allConfigs().length) this.checkAll(); }),
+      this.view.onDidChangeVisibility((e) => { if (e.visible && !this.scan && !this.scanning && this.allConfigs().length) this.checkAll(false, false, true); }),
       this.view, this.changed,
       vscode.window.registerFileDecorationProvider(this.deco),
       this.teamView, this.backupView,
@@ -126,7 +131,7 @@ class Guard implements vscode.Disposable, ViewModel {
     );
     this.fire();
     this.restartPolling();
-    if (this.settings.enabled && this.settings.scanOnStartup && this.allConfigs().length) setTimeout(() => this.checkAll(), 3000);
+    if (this.settings.enabled && this.settings.scanOnStartup && this.allConfigs().length) setTimeout(() => this.checkAll(false, false, true), 3000); // first check: show its progress
     setTimeout(() => this.pruneBackups(), 15000);
     setTimeout(() => this.refreshTeam(true), 4000);
     this.warnAboutSftpUploadOnSave();
@@ -889,19 +894,36 @@ class Guard implements vscode.Disposable, ViewModel {
 
   // ---------------------------------------------------------------- whole project
 
-  private checkAll(manual = false, deep = false): Promise<void> {
-    if (this.scanning) return this.scanning;
+  /**
+   * @param manual  the user asked (errors are shown)
+   * @param showPage  show the progress page: manual checks and the first check of the session;
+   *                  never the periodic background ones
+   */
+  private checkAll(manual = false, deep = false, showPage = manual): Promise<void> {
+    if (this.scanning) {
+      // Asked while a background check is already running: put a page on that one instead of hiding it.
+      if (showPage && this.scanPage && !this.scanPage.p && this.settings.progressPage) {
+        const h = this.scanPage, p = (h.p = this.openCheckPage(deep));
+        // catch the new page up with what the running check already knows
+        if (h.scope) p.setScope(h.scope.files, h.scope.bytes);
+        if (h.done) p.setDone(h.done.files, h.done.bytes, h.done.rel);
+      }
+      else if (showPage) SyncProgress.revealCurrent();
+      return this.scanning;
+    }
     if (this.bulk) {
       // Don't compare files while they are being replaced: check once the sync is done.
       if (manual) vscode.window.setStatusBarMessage(`$(sync~spin) SFTP Guard will check all files when it finishes ${this.bulk.label}`, 5000);
-      this.scanning = this.bulk.done.then(() => { this.scanning = undefined; return this.checkAll(manual, deep); });
+      this.scanning = this.bulk.done.then(() => { this.scanning = undefined; return this.checkAll(manual, deep, showPage); });
       return this.scanning;
     }
-    const prog = manual && this.settings.progressPage && this.allConfigs().length
-      ? SyncProgress.start({ mode: 'check', title: deep ? 'Deep check: re-hashing every file' : 'Checking all files', subtitle: this.projectLabel() })
-      : undefined;
-    this.scanning = this.runScan(deep, prog)
+    const holder: ScanPage = {
+      p: showPage && this.settings.progressPage && this.allConfigs().length ? this.openCheckPage(deep) : undefined,
+    };
+    this.scanPage = holder;
+    this.scanning = this.runScan(deep, holder)
       .then(() => {
+        const prog = holder.p;
         if (!prog || !this.scan) return;
         const n = this.scan.rows.length;
         prog.finish(n ? `${n} of ${this.scan.total} files differ from the server. See the SFTP Guard panel.` : `All ${this.scan.total} files match the server.`);
@@ -909,11 +931,15 @@ class Guard implements vscode.Disposable, ViewModel {
       .catch((e) => {
         this.log(`Check all failed: ${e.message}`);
         if (manual) vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`);
-        prog?.finish(`Check failed: ${e.message}`, false);
+        holder.p?.finish(`Check failed: ${e.message}`, false);
       })
-      .finally(() => { this.scanning = undefined; this.fire(); });
+      .finally(() => { this.scanning = undefined; this.scanPage = undefined; this.fire(); });
     this.fire();
     return this.scanning;
+  }
+
+  private openCheckPage(deep: boolean): SyncProgress {
+    return SyncProgress.start({ mode: 'check', title: deep ? 'Deep check: re-hashing every file' : 'Checking all files', subtitle: this.projectLabel() });
   }
 
   private cacheFile(cfg: SftpConfig) {
@@ -921,7 +947,7 @@ class Guard implements vscode.Disposable, ViewModel {
   }
 
   /** Hash both sides: fast (cached, changed files only) when possible, else the full method. */
-  private async hashBothSides(cfg: SftpConfig, forceDeep: boolean, prog?: SyncProgress): Promise<{ remote: Map<string, string>; local: Map<string, string> }> {
+  private async hashBothSides(cfg: SftpConfig, forceDeep: boolean, page: ScanPage = {}): Promise<{ remote: Map<string, string>; local: Map<string, string>; sizes?: Map<string, number> }> {
     const s = this.settings;
     const ign = (rel: string) => isIgnored(cfg, rel);
     if (!s.ignoreLineEndings) {
@@ -931,14 +957,16 @@ class Guard implements vscode.Disposable, ViewModel {
       const r = await fastScan({
         client: this.client(cfg), remoteRoot: cfg.remotePath, localRoot: cfg.contextAbs,
         pruneNames: s.scanPrune, pruneDirs: cfg.ignoredDirs, isIgnored: ign, cache, deep,
-        onPhase: (t) => prog?.phase(t),
-        onLocalHashed: (rel, bytes, done, total) => { if (prog) { if (done === 1) prog.setTotal(total); prog.step(rel, bytes); } },
+        // page.p is read each time: a page can be attached after the check started.
+        onPhase: (t) => page.p?.phase(t, !page.scope), // spinner until the scope is known, then a real percentage
+        onScope: (files, bytes) => { page.scope = { files, bytes }; page.p?.setScope(files, bytes); },
+        onProgress: (done, bytes, rel) => { page.done = { files: done, bytes, rel }; page.p?.setDone(done, bytes, rel); },
       });
       if (r) {
         try { saveCache(this.cacheFile(cfg), cache); } catch (e: any) { this.log(`Could not save scan cache: ${e.message}`); }
         const f = (x: { files: number; hashed: number; ms: number }) => `${x.files} files, ${x.hashed} hashed, ${x.ms} ms`;
         this.log(`Fast check${deep ? ' (deep: re-hashed everything)' : ''}: server ${f(r.remoteStats)}; local ${f(r.localStats)}`);
-        return { remote: r.remote, local: r.local };
+        return { remote: r.remote, local: r.local, sizes: r.remoteSizes };
       }
       this.log('Fast check not supported by this server (needs GNU find and sha256sum); using full hashing.');
     }
@@ -951,7 +979,7 @@ class Guard implements vscode.Disposable, ViewModel {
     return this.allConfigs().map((c) => c.name || `${c.username}@${c.host}`).join(', ');
   }
 
-  private async runScan(deep = false, prog?: SyncProgress) {
+  private async runScan(deep = false, page: ScanPage = {}) {
     const cfgs = this.allConfigs();
     if (!cfgs.length) { vscode.window.showInformationMessage('No SFTP config found in .vscode/sftp.json.'); return; }
     const s = this.settings;
@@ -960,9 +988,9 @@ class Guard implements vscode.Disposable, ViewModel {
 
     await vscode.window.withProgress({ location: { viewId: 'sftpGuard.status' } }, async () => {
       for (const cfg of cfgs) {
-        let remote: Map<string, string>, local: Map<string, string>;
+        let remote: Map<string, string>, local: Map<string, string>, sizes: Map<string, number> | undefined;
         try {
-          ({ remote, local } = await this.hashBothSides(cfg, deep, prog));
+          ({ remote, local, sizes } = await this.hashBothSides(cfg, deep, page));
           this.serverErr.delete(cfg.key);
         } catch (e: any) {
           this.serverErr.set(cfg.key, e.message);
@@ -975,7 +1003,7 @@ class Guard implements vscode.Disposable, ViewModel {
           const l = local.get(rel) ?? null, r = remote.get(rel) ?? null;
           const state = classify(l, r, this.getBase(t));
           if (state === 'synced') { if (r && this.getBase(t) !== r) await this.setBase(t, r); continue; }
-          rows.push({ t, state, rel, uri: vscode.Uri.file(path.join(cfg.contextAbs, ...rel.split('/'))) });
+          rows.push({ t, state, rel, uri: vscode.Uri.file(path.join(cfg.contextAbs, ...rel.split('/'))), size: sizes?.get(rel) });
         }
       }
     });
@@ -997,8 +1025,12 @@ class Guard implements vscode.Disposable, ViewModel {
     const rows = this.rowsOf(node);
     if (!rows.length) return;
     const risky = node?.id === 'unknown' || node?.id === 'conflicts';
+    // How much a download brings down, and whether it fits on this disk.
+    const bytes = dir === 'download' ? rows.reduce((a, r) => a + (r.size ?? 0), 0) : 0;
+    if (bytes > 0 && !(await this.enoughSpace(rows, bytes))) return;
+    const sizeNote = bytes > 0 ? ` (${formatSize(bytes)})` : '';
     if (risky) {
-      const n = rows.length, files = `${n} file${n === 1 ? '' : 's'}`;
+      const n = rows.length, files = `${n} file${n === 1 ? '' : 's'}${sizeNote}`;
       const why = node.id === 'conflicts'
         ? 'These files were changed both by you and on the server.'
         : "These files are different from the server, and SFTP Guard has no record of which copy is newer (this is normal the first time it runs).";
@@ -1015,9 +1047,33 @@ class Guard implements vscode.Disposable, ViewModel {
     }
     if (this.bulk) { this.showBulkBusy(); return; } // another one started while the question was open
     const n = rows.length;
-    const run = dir === 'download' ? this.bulkDownload(rows) : this.bulkUpload(rows, risky);
+    const run = dir === 'download' ? this.bulkDownload(rows, bytes) : this.bulkUpload(rows, risky);
     this.bulk = { label: `${dir === 'download' ? 'downloading' : 'uploading'} ${n} file${n === 1 ? '' : 's'}`, done: run.then(() => undefined, () => undefined) };
     try { await run; } finally { this.bulk = undefined; }
+  }
+
+  /**
+   * Refuse a download that can't fit. Replaced local files free their own space, so only the
+   * growth counts. Returns true when there is room (or free space can't be read).
+   */
+  private async enoughSpace(rows: Row[], bytes: number): Promise<boolean> {
+    const statfs = (fs.promises as any).statfs as ((p: string) => Promise<{ bavail: number | bigint; bsize: number | bigint }>) | undefined;
+    if (!statfs || !rows.length) return true;
+    let growth = bytes;
+    for (const r of rows) { try { growth -= fs.statSync(r.uri.fsPath).size; } catch { /* new file */ } }
+    if (growth <= 0) return true;
+    let free: number;
+    try {
+      const st = await statfs(rows[0].t.cfg.contextAbs);
+      free = Number(st.bavail) * Number(st.bsize);
+    } catch { return true; }
+    const margin = 100 * 1024 * 1024; // keep some room for the OS and backups
+    if (growth + margin <= free) return true;
+    await vscode.window.showErrorMessage(`Not enough disk space to download ${formatSize(bytes)}.`, {
+      modal: true,
+      detail: `These files need about ${formatSize(growth)} more than they take now, and the drive has ${formatSize(free)} free. Free up some space, or download fewer files.`,
+    });
+    return false;
   }
 
   /** A sync is already running: show it instead of starting a second one. */
@@ -1079,10 +1135,11 @@ class Guard implements vscode.Disposable, ViewModel {
     return this.scan?.rows.find((r) => r.uri.fsPath === fsPath)?.state;
   }
 
-  private async bulkDownload(rows: { t: Target; uri: vscode.Uri }[]) {
+  private async bulkDownload(rows: { t: Target; uri: vscode.Uri }[], totalBytes = 0) {
     const n = rows.length;
+    const size = totalBytes > 0 ? ` (${formatSize(totalBytes)})` : '';
     const page = this.settings.progressPage && n > 1
-      ? SyncProgress.start({ mode: 'download', title: `Downloading ${n} files from the server`, subtitle: this.projectLabel(), total: n }) : undefined;
+      ? SyncProgress.start({ mode: 'download', title: `Downloading ${n} files${size} from the server`, subtitle: this.projectLabel(), total: n, totalBytes }) : undefined;
     try {
       await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'SFTP Guard: downloading' }, async (prog) => {
         for (const r of rows) {

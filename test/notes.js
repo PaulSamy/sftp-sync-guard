@@ -14,3 +14,17 @@ assert.ok(!out.includes('<img') && out.includes('&lt;img'), 'html must be escape
 assert.strictEqual((out.match(/<ul>/g) || []).length, 1);
 assert.ok(renderNotes('').includes('No release notes'));
 console.log('All release-notes checks passed.');
+
+// Size labels used on group rows and in the download confirmation.
+{
+  const Module2 = require('module');
+  const load2 = Module2._load;
+  Module2._load = function (r, ...a) { return r === 'vscode' ? { EventEmitter: class {}, TreeItem: class {}, ThemeIcon: class {}, ThemeColor: class {}, TreeItemCollapsibleState: {} } : load2.call(this, r, ...a); };
+  const { formatSize } = require('../out/view.js');
+  Module2._load = load2;
+  assert.strictEqual(formatSize(27), '27 B');
+  assert.strictEqual(formatSize(1536), '1.5 KB');
+  assert.strictEqual(formatSize(300 * 1024 * 1024), '300 MB');
+  assert.strictEqual(formatSize(5.5 * 1024 ** 3), '5.5 GB');
+  console.log('All size-label checks passed.');
+}

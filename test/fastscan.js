@@ -94,6 +94,23 @@ const N = Number(process.env.FILES || 3000), IMAGES = Number(process.env.IMAGES 
   assert.equal(deep.remoteStats.hashed, deep.remoteStats.files);
   ok('deep check re-hashes every file');
 
+  // progress: the scope (files + bytes) is known up front, then counts up to exactly that
+  {
+    let scope, last, calls = 0, before = true, phases = [];
+    const pg = await fastScan({ ...args, deep: true,
+      onPhase: (t) => phases.push(t),
+      onScope: (files, bytes) => { scope = { files, bytes }; before = false; },
+      onProgress: (files, bytes) => { assert.ok(!before, 'progress only after the scope is known'); calls++; last = { files, bytes };
+        assert.ok(files <= scope.files && bytes <= scope.bytes, 'never past 100%'); } });
+    assert.equal(scope.files, pg.remoteStats.hashed + pg.localStats.hashed);
+    const realBytes = [...pg.remoteSizes.values()].reduce((a, b) => a + b, 0) + [...pg.local.keys()].reduce((a, k) => a + fs.statSync(path.join(loc, k)).size, 0);
+    assert.equal(scope.bytes, realBytes, 'scope bytes = size of everything to hash');
+    assert.deepStrictEqual(last, scope, 'ends at exactly 100%');
+    assert.ok(calls > 1, 'reports progress more than once');
+    assert.ok(phases.some((p) => /^Checking \d+ new or changed files/.test(p)), 'tells what it is about to check');
+    ok(`progress: scope ${scope.files} files / ${scope.bytes} bytes known first, ${calls} updates, ends at 100%`);
+  }
+
   // odd names
   fs.writeFileSync(path.join(srv, "app/it's $weird & name.txt"), 'w');
   const odd = await fastScan(args);

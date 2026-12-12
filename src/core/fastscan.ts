@@ -5,7 +5,8 @@
 //      one `find -printf` on the server, fs.stat locally) - milliseconds;
 //   2. reuses the hash from the previous scan for every file whose signature is
 //      unchanged ("change time" can't be faked by upload tools, so edits always show);
-//   3. hashes only new/changed files, in one batch command.
+//   3. hashes only new/changed files, in batches (server and this PC at the same time),
+//      after working out the total size first so progress can be shown.
 // With nothing changed, a full check reads zero files.
 import * as fs from 'fs';
 import * as path from 'path';
@@ -95,60 +96,106 @@ export async function fastScan(opts: {
   pruneNames: string[]; pruneDirs: string[]; isIgnored: (rel: string) => boolean;
   cache: ScanCache; deep: boolean;
   onPhase?: (text: string) => void;
-  onLocalHashed?: (rel: string, bytes: number, done: number, total: number) => void;
-}): Promise<{ remote: Map<string, string>; local: Map<string, string>; remoteStats: ScanStats; localStats: ScanStats } | undefined> {
+  /** Called once both sides are listed: how many files / bytes will be hashed in total. */
+  onScope?: (files: number, bytes: number) => void;
+  /** Running totals while hashing (server and this PC together). */
+  onProgress?: (doneFiles: number, doneBytes: number, lastFile: string) => void;
+}): Promise<{ remote: Map<string, string>; local: Map<string, string>; remoteSizes: Map<string, number>; remoteStats: ScanStats; localStats: ScanStats } | undefined> {
   const { client, cache } = opts;
+  const sizeOf = (sig: string) => Number(sig.split(' ')[0]) || 0;
 
-  // ---- server
+  // ---- 1. list both sides (no file contents read)
   let t0 = Date.now();
   opts.onPhase?.('Listing files on the server…');
   const rlist = await remoteList(client, opts.remoteRoot, opts.pruneNames, opts.pruneDirs);
   if (!rlist) return undefined;
+  const rListMs = Date.now() - t0;
   const rkeep = [...rlist].filter(([rel]) => !opts.isIgnored(rel));
-  const rneed = rkeep.filter(([rel, sig]) => opts.deep || cache.remote[rel]?.[0] !== sig).map(([rel]) => rel);
-  opts.onPhase?.(rneed.length ? `Hashing ${rneed.length} new or changed file${rneed.length === 1 ? '' : 's'} on the server…` : `Server: ${rkeep.length} files, nothing changed`);
-  const rhashed = await remoteHashMany(client, opts.remoteRoot, rneed);
-  if (!rhashed) return undefined;
-  const remote = new Map<string, string>();
-  const newRemote: HashCache = {};
-  for (const [rel, sig] of rkeep) {
-    const h = rhashed.get(rel) ?? (cache.remote[rel]?.[0] === sig ? cache.remote[rel][1] : undefined);
-    if (!h) continue; // vanished between list and hash
-    remote.set(rel, h);
-    newRemote[rel] = [sig, h];
-  }
-  const remoteStats: ScanStats = { files: rkeep.length, hashed: rneed.length, reused: rkeep.length - rneed.length, ms: Date.now() - t0 };
+  const rneed = rkeep.filter(([rel, sig]) => opts.deep || cache.remote[rel]?.[0] !== sig);
 
-  // ---- local
-  t0 = Date.now();
+  let t1 = Date.now();
   opts.onPhase?.('Listing files on this PC…');
   const llist = await localList(opts.localRoot, opts.pruneNames, opts.isIgnored);
+  const lListMs = Date.now() - t1;
   const local = new Map<string, string>();
   const newLocal: HashCache = {};
-  let lhashed = 0;
   const todo: [string, { sig: string; abs: string }][] = [];
   for (const [rel, v] of llist) {
     const c = cache.local[rel];
     if (!opts.deep && c && c[0] === v.sig) { local.set(rel, c[1]); newLocal[rel] = c; }
     else todo.push([rel, v]);
   }
-  // hash changed local files, a few at a time
-  for (let i = 0; i < todo.length; i += 16) {
-    await Promise.all(todo.slice(i, i + 16).map(async ([rel, v]) => {
-      try {
-        const buf = await fs.promises.readFile(v.abs);
-        const h = sha256(buf);
-        local.set(rel, h); newLocal[rel] = [v.sig, h]; lhashed++;
-        opts.onLocalHashed?.(rel, buf.length, lhashed, todo.length);
-      } catch { /* vanished */ }
-    }));
+
+  // ---- 2. the scope: exactly what has to be hashed, so progress can be shown
+  const rBytes = rneed.reduce((n, [, sig]) => n + sizeOf(sig), 0);
+  const lBytes = todo.reduce((n, [, v]) => n + sizeOf(v.sig), 0);
+  const scopeFiles = rneed.length + todo.length;
+  opts.onScope?.(scopeFiles, rBytes + lBytes);
+  let doneFiles = 0, doneBytes = 0;
+  const tick = (files: number, bytes: number, rel: string) => { doneFiles += files; doneBytes += bytes; opts.onProgress?.(doneFiles, doneBytes, rel); };
+  const fmt = (b: number) => (b < 1048576 ? `${Math.max(1, Math.round(b / 1024))} KB` : `${(b / 1048576).toFixed(b < 10485760 ? 1 : 0)} MB`);
+  opts.onPhase?.(scopeFiles
+    ? `Checking ${scopeFiles} new or changed file${scopeFiles === 1 ? '' : 's'} (${fmt(rBytes + lBytes)})…`
+    : 'Nothing changed since the last check');
+
+  // ---- 3. hash server and PC side at the same time
+  const remoteJob = (async () => {
+    t0 = Date.now();
+    // Batches small enough to show progress, few enough (≤ ~40) that the extra SSH round trips
+    // cost little: on a normal VPS each one is a few tens of milliseconds.
+    const maxFiles = Math.max(1000, Math.ceil(rneed.length / 40));
+    const maxBytes = Math.max(64 * 1048576, Math.ceil(rBytes / 40));
+    const hashed = new Map<string, string>();
+    for (let i = 0; i < rneed.length;) {
+      const batch: string[] = [];
+      let bytes = 0;
+      while (i < rneed.length && batch.length < maxFiles && (batch.length === 0 || bytes + sizeOf(rneed[i][1]) <= maxBytes)) {
+        batch.push(rneed[i][0]); bytes += sizeOf(rneed[i][1]); i++;
+      }
+      const got = await remoteHashMany(client, opts.remoteRoot, batch);
+      if (!got) return undefined; // server can't do it: caller falls back
+      for (const [k, v] of got) hashed.set(k, v);
+      tick(batch.length, bytes, batch[batch.length - 1]);
+    }
+    return { hashed, ms: Date.now() - t0 };
+  })();
+
+  let lhashed = 0;
+  const localJob = (async () => {
+    t1 = Date.now();
+    for (let i = 0; i < todo.length; i += 16) {
+      await Promise.all(todo.slice(i, i + 16).map(async ([rel, v]) => {
+        try {
+          const buf = await fs.promises.readFile(v.abs);
+          const h = sha256(buf);
+          local.set(rel, h); newLocal[rel] = [v.sig, h]; lhashed++;
+          tick(1, sizeOf(v.sig), rel);
+        } catch { /* vanished */ }
+      }));
+    }
+    return Date.now() - t1;
+  })();
+
+  const [r, lHashMs] = await Promise.all([remoteJob, localJob]);
+  if (!r) return undefined;
+
+  const remote = new Map<string, string>();
+  const remoteSizes = new Map<string, number>();
+  const newRemote: HashCache = {};
+  for (const [rel, sig] of rkeep) {
+    const h = r.hashed.get(rel) ?? (cache.remote[rel]?.[0] === sig ? cache.remote[rel][1] : undefined);
+    if (!h) continue; // vanished between list and hash
+    remote.set(rel, h);
+    remoteSizes.set(rel, sizeOf(sig));
+    newRemote[rel] = [sig, h];
   }
-  const localStats: ScanStats = { files: llist.size, hashed: lhashed, reused: llist.size - todo.length, ms: Date.now() - t0 };
+  const remoteStats: ScanStats = { files: rkeep.length, hashed: rneed.length, reused: rkeep.length - rneed.length, ms: rListMs + r.ms };
+  const localStats: ScanStats = { files: llist.size, hashed: lhashed, reused: llist.size - todo.length, ms: lListMs + lHashMs };
 
   cache.remote = newRemote;
   cache.local = newLocal;
   if (opts.deep) cache.deepAt = Date.now();
-  return { remote, local, remoteStats, localStats };
+  return { remote, local, remoteSizes, remoteStats, localStats };
 }
 
 export function loadCache(file: string): ScanCache {

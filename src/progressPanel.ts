@@ -21,7 +21,7 @@ export class SyncProgress {
   private detached = false;
   private startMsg: any;
 
-  static start(opts: { mode: ProgressMode; title: string; subtitle?: string; total?: number }): SyncProgress {
+  static start(opts: { mode: ProgressMode; title: string; subtitle?: string; total?: number; totalBytes?: number }): SyncProgress {
     const prev = SyncProgress.current;
     const reuse = prev && !prev.detached ? prev.panel : undefined;
     if (prev) prev.detached = true;
@@ -38,9 +38,9 @@ export class SyncProgress {
     return true;
   }
 
-  private constructor(opts: { mode: ProgressMode; title: string; subtitle?: string; total?: number }, reuse?: vscode.WebviewPanel) {
+  private constructor(opts: { mode: ProgressMode; title: string; subtitle?: string; total?: number; totalBytes?: number }, reuse?: vscode.WebviewPanel) {
     this.total = opts.total ?? 0;
-    this.startMsg = { type: 'start', mode: opts.mode, title: opts.title, subtitle: opts.subtitle ?? '', total: this.total };
+    this.startMsg = { type: 'start', mode: opts.mode, title: opts.title, subtitle: opts.subtitle ?? '', total: this.total, totalBytes: opts.totalBytes ?? 0 };
     if (reuse) {
       this.panel = reuse;
       this.listen(reuse);
@@ -68,6 +68,7 @@ export class SyncProgress {
     // The page was closed while the work kept running: rebuild it at the current state.
     this.openPanel();
     this.post(this.startMsg);
+    if (this.scopeMsg) this.post(this.scopeMsg);
     if (this.phaseMsg) this.post(this.phaseMsg);
     this.sendProgress();
   }
@@ -77,6 +78,26 @@ export class SyncProgress {
   phase(text: string, indeterminate = true) {
     this.phaseMsg = { type: 'phase', text, indeterminate };
     this.post(this.phaseMsg);
+  }
+
+  private totalBytes = 0;
+  private scopeMsg?: any;
+
+  /** The work ahead is known: `files` files, `bytes` bytes. Progress is measured against it. */
+  setScope(files: number, bytes: number) {
+    this.total = files;
+    this.totalBytes = bytes;
+    this.scopeMsg = { type: 'scope', total: files, totalBytes: bytes };
+    this.post(this.scopeMsg);
+    this.sendProgress();
+  }
+
+  /** Absolute progress: `done` files and `bytes` bytes finished, `file` the latest one. */
+  setDone(done: number, bytes: number, file: string) {
+    this.done = done;
+    this.bytes = bytes;
+    this.file = file;
+    this.flush();
   }
 
   /** One file finished (bytes moved, if any). */
@@ -200,7 +221,7 @@ function html(nonce: string): string {
   </div>
   <div class="stats">
     <div class="stat"><b id="sFiles">0</b><span>files</span></div>
-    <div class="stat"><b id="sBytes">–</b><span>transferred</span></div>
+    <div class="stat"><b id="sBytes">–</b><span id="lBytes">transferred</span></div>
     <div class="stat"><b id="sSpeed">–</b><span>speed</span></div>
     <div class="stat"><b id="sEta">–</b><span>left</span></div>
   </div>
@@ -213,7 +234,7 @@ function html(nonce: string): string {
   const vscode = acquireVsCodeApi();
   const $ = (id) => document.getElementById(id);
   const root = $('root'), fg = $('fg'), C = 314.16;
-  let shown = 0, target = 0, closing = false;
+  let shown = 0, target = 0, closing = false, totalBytes = 0;
   const mb = (b) => b < 1024 ? Math.round(b) + ' B' : b < 1048576 ? (b / 1024).toFixed(b < 10240 ? 1 : 0) + ' KB' : (b / 1048576).toFixed(1) + ' MB';
   const dur = (ms) => { const s = Math.round(ms / 1000); return s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s'; };
   function animate() {            // smooth count-up of the percentage
@@ -225,24 +246,35 @@ function html(nonce: string): string {
   }
   window.addEventListener('message', ({ data: m }) => {
     if (m.type === 'start') {
-      closing = false;
+      closing = false; totalBytes = m.totalBytes || 0;
+      $('lBytes').textContent = m.mode === 'check' ? 'checked' : 'transferred';
       root.className = 'wrap ' + (m.mode === 'download' ? 'down' : m.mode === 'upload' ? 'up' : 'check') + (m.total ? '' : ' indet');
       $('title').textContent = m.title; $('sub').textContent = m.subtitle;
       $('nServer').querySelector('svg').classList.toggle('glow', m.mode === 'download');
       $('nPc').querySelector('svg').classList.toggle('glow', m.mode === 'upload');
       $('summary').textContent = ''; $('foot').textContent = ''; $('file').textContent = 'Connecting…'; $('sEta').nextElementSibling.textContent = 'left';
-      $('sFiles').textContent = m.total ? '0 / ' + m.total : '0'; $('sBytes').textContent = '–'; $('sSpeed').textContent = '–'; $('sEta').textContent = '–';
+      $('sFiles').textContent = m.total ? '0 / ' + m.total : '0'; $('sBytes').textContent = '–'; $('sSpeed').textContent = '–'; $('sEta').textContent = '–'; if (totalBytes) $('sBytes').textContent = '0 of ' + mb(totalBytes);
       shown = target = 0; animate();
+    } else if (m.type === 'scope') {
+      totalBytes = m.totalBytes || 0;
+      if (m.total) root.classList.remove('indet');
+      $('sFiles').textContent = '0 / ' + m.total;
+      if (totalBytes) $('sBytes').textContent = '0 of ' + mb(totalBytes);
+      if (!m.total) { target = 100; requestAnimationFrame(animate); }
     } else if (m.type === 'phase') {
       $('file').textContent = m.text;
       root.classList.toggle('indet', !!m.indeterminate);
     } else if (m.type === 'progress') {
       if (m.total) root.classList.remove('indet');
       $('sFiles').textContent = m.total ? m.done + ' / ' + m.total : String(m.done);
-      if (m.bytes) { $('sBytes').textContent = mb(m.bytes); $('sSpeed').textContent = mb(m.bytes / Math.max(.5, m.elapsed / 1000)) + '/s'; }
-      if (m.total && m.done && m.done < m.total) $('sEta').textContent = '~' + dur(m.elapsed / m.done * (m.total - m.done));
+      if (m.bytes) { $('sBytes').textContent = totalBytes ? mb(m.bytes) + ' of ' + mb(totalBytes) : mb(m.bytes); $('sSpeed').textContent = mb(m.bytes / Math.max(.5, m.elapsed / 1000)) + '/s'; }
+      else if (totalBytes) $('sBytes').textContent = '0 of ' + mb(totalBytes);
+      if (totalBytes && m.bytes && m.bytes < totalBytes) $('sEta').textContent = '~' + dur(m.elapsed / m.bytes * (totalBytes - m.bytes));
+      else if (m.total && m.done && m.done < m.total) $('sEta').textContent = '~' + dur(m.elapsed / m.done * (m.total - m.done));
       if (m.file) $('file').textContent = m.file;
-      target = m.total ? Math.min(100, 100 * m.done / m.total) : 0; requestAnimationFrame(animate);
+      // measure by size when known (one big file is more work than many tiny ones)
+      target = totalBytes ? Math.min(100, 100 * m.bytes / totalBytes) : m.total ? Math.min(100, 100 * m.done / m.total) : target;
+      requestAnimationFrame(animate);
     } else if (m.type === 'done') {
       root.classList.remove('indet'); root.classList.add('finished', m.ok ? 'ok' : 'bad');
       target = 100; requestAnimationFrame(animate);
