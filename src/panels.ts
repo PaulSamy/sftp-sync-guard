@@ -2,7 +2,7 @@
 // server) and "Backups" (local version history).
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { ChangeEntry, timeAgo } from './core/changelog';
+import { ChangeEntry, timeAgo, groupByDay } from './core/changelog';
 
 export interface TeamRow extends ChangeEntry { uri?: vscode.Uri; mine: boolean; }
 export interface HistoryRow { id: string; rel: string; action: string; time: number; who: string; size: number; note?: string; }
@@ -47,15 +47,39 @@ export class TeamChangesProvider extends ListProvider<TeamRow> {
   }
 }
 
-export class BackupsProvider extends ListProvider<HistoryRow> {
-  constructor(private rows: () => HistoryRow[]) { super(); }
+/** A day in the Backups view; its children are that day's backed-up versions. */
+export interface BackupDay { kind: 'day'; key: string; label: string; rows: HistoryRow[] }
+type BackupNode = BackupDay | HistoryRow;
 
-  getChildren(): HistoryRow[] { return this.rows(); }
+export class BackupsProvider implements vscode.TreeDataProvider<BackupNode> {
+  private emitter = new vscode.EventEmitter<void>();
+  readonly onDidChangeTreeData = this.emitter.event;
+  refresh() { this.emitter.fire(); }
 
-  getTreeItem(r: HistoryRow): vscode.TreeItem {
+  constructor(private rows: () => HistoryRow[]) {}
+
+  getChildren(n?: BackupNode): BackupNode[] {
+    if (n && 'kind' in n) return n.rows;
+    if (n) return [];
+    return groupByDay(this.rows()).map((g) => ({ kind: 'day' as const, key: g.key, label: g.label, rows: g.items }));
+  }
+
+  getTreeItem(n: BackupNode): vscode.TreeItem {
+    if ('kind' in n) {
+      const it = new vscode.TreeItem(n.label, vscode.TreeItemCollapsibleState.Collapsed);
+      it.id = 'day-' + n.key; // keeps a day open or closed across refreshes
+      const files = new Set(n.rows.map((r) => r.rel)).size;
+      it.description = `${files} file${files === 1 ? '' : 's'}${n.rows.length > files ? ` · ${n.rows.length} versions` : ''}`;
+      it.tooltip = new Date(n.rows[0].time).toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+      it.iconPath = new vscode.ThemeIcon('calendar');
+      it.contextValue = 'backupDay';
+      return it;
+    }
+    const r = n;
     const it = new vscode.TreeItem(path.posix.basename(r.rel), vscode.TreeItemCollapsibleState.None);
     const [label, icon] = BACKUP_LABEL[r.action] ?? [r.action, 'history'];
-    it.description = `${label} · ${timeAgo(r.time)}`;
+    const dir = path.posix.dirname(r.rel);
+    it.description = `${new Date(r.time).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })} · ${label}${dir !== '.' ? ` · ${dir}` : ''}`;
     it.tooltip = `${r.rel}\n${label}${r.note ? ` (${r.note})` : ''}\n${new Date(r.time).toLocaleString()} · ${r.who}\n${r.size} bytes\n\nClick to compare with the current file.`;
     it.iconPath = new vscode.ThemeIcon(icon);
     it.contextValue = 'backup';

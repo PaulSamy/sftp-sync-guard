@@ -489,6 +489,16 @@
           "group": "1_actions@4"
         },
         {
+          "command": "sftpGuard.ignorePath",
+          "when": "view == sftpGuard.status && viewItem =~ /^file/",
+          "group": "2_ignore@1"
+        },
+        {
+          "command": "sftpGuard.ignoreExtension",
+          "when": "view == sftpGuard.status && viewItem =~ /^file/",
+          "group": "2_ignore@2"
+        },
+        {
           "command": "sftpGuard.backup.compare",
           "when": "view == sftpGuard.backups && viewItem == backup",
           "group": "inline@1"

@@ -89,5 +89,21 @@ assert.ok(md.indexOf('Ahmed') < md.indexOf('Paul'), 'newest first');
 assert.equal(timeAgo(Date.now() - 5 * 60e3), '5m ago');
 ok('changelog: line counts, parsing, readable day-by-day changelog');
 
+{
+  const { groupByDay, dayLabel } = require('../out/core/changelog');
+  const now = new Date(2026, 11, 13, 10, 0).getTime();          // 13 Dec 2026, 10:00 local
+  const at = (d, h) => new Date(2026, 11, d, h, 0).getTime();
+  const items = [
+    { time: at(12, 23), rel: 'b' }, { time: at(13, 9), rel: 'a' }, { time: at(13, 0), rel: 'c' },
+    { time: at(8, 12), rel: 'd' }, { time: new Date(2025, 5, 1, 12).getTime(), rel: 'e' },
+  ];
+  const g = groupByDay(items, now);
+  assert.deepEqual(g.map((x) => x.label.startsWith('Today') || x.label.startsWith('Yesterday') ? x.label : 'date'), ['Today', 'Yesterday', 'date', 'date']);
+  assert.deepEqual(g[0].items.map((x) => x.rel), ['a', 'c'], 'newest first inside a day, midnight counts as that day');
+  assert.ok(/2025/.test(g[3].label) && !/2026/.test(g[2].label), 'year only when it is not this year');
+  assert.equal(dayLabel(at(13, 23), now), 'Today');
+  ok('backups grouped by day: Today, Yesterday, then dates');
+}
+
 fs.rmSync(root, { recursive: true, force: true });
 console.log(`\nAll ${passed} backup checks passed.`);

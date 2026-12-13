@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.9
+
+- **Ignore from the SFTP Guard panel.** Right-click a file in Your changes, Different, Teammate changed or Both changed → **SFTP Guard: Ignore** or **Ignore This File Type**. Select several files to ignore them all at once. The panel re-checks right away instead of going empty until the next check.
+- **Backups are grouped by day.** Today, Yesterday, then dates, each showing how many files it has. Open a day to see its files with the time, what happened (uploaded, downloaded, …) and the folder. Click a file to compare it, as before. The view now keeps more than the last 50 versions.
+
 ## 0.5.8
 
 - **sftp.json can never be uploaded.** Files in `.vscode` (where sftp.json keeps the server password), `.git`, and anything on sftp.json's own ignore list never leave this PC, whatever the command. Before, **Upload Once** from the Command Palette could still send them after one question. Every upload now does a last check right before writing to the server.

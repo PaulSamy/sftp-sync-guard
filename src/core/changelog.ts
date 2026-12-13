@@ -71,3 +71,32 @@ export function timeAgo(t: number, now = Date.now()): string {
   if (s < 7 * 86400) return `${Math.floor(s / 86400)}d ago`;
   return new Date(t).toLocaleDateString();
 }
+
+/** Local calendar day of a timestamp, as "YYYY-MM-DD" (for grouping). */
+export function dayKey(t: number): string {
+  const d = new Date(t);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** "Today", "Yesterday", or e.g. "Mon, 8 Dec" (with the year when it isn't this year). */
+export function dayLabel(t: number, now = Date.now()): string {
+  const k = dayKey(t);
+  if (k === dayKey(now)) return 'Today';
+  const y = new Date(now); y.setDate(y.getDate() - 1);
+  if (k === dayKey(y.getTime())) return 'Yesterday';
+  const d = new Date(t);
+  const sameYear = d.getFullYear() === new Date(now).getFullYear();
+  return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', ...(sameYear ? {} : { year: 'numeric' }) });
+}
+
+/** Group items (newest first) by local day, keeping their order. */
+export function groupByDay<T extends { time: number }>(items: T[], now = Date.now()): { key: string; label: string; items: T[] }[] {
+  const out: { key: string; label: string; items: T[] }[] = [];
+  for (const it of [...items].sort((a, b) => b.time - a.time)) {
+    const key = dayKey(it.time);
+    const last = out[out.length - 1];
+    if (last && last.key === key) last.items.push(it);
+    else out.push({ key, label: dayLabel(it.time, now), items: [it] });
+  }
+  return out;
+}

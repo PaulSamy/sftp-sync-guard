@@ -106,7 +106,7 @@ class Guard implements vscode.Disposable, ViewModel {
   constructor(private ctx: vscode.ExtensionContext) {
     this.status.command = 'sftpGuard.showActions';
     this.tree = new GuardTreeProvider(this);
-    this.view = vscode.window.createTreeView('sftpGuard.status', { treeDataProvider: this.tree });
+    this.view = vscode.window.createTreeView('sftpGuard.status', { treeDataProvider: this.tree, canSelectMany: true });
     this.loadConfigs();
     this.registerCommands();
 
@@ -196,6 +196,7 @@ class Guard implements vscode.Disposable, ViewModel {
   }
 
   private reload() {
+    const hadScan = !!this.scan;
     for (const c of this.clients.values()) c.close();
     this.clients.clear();
     this.info.clear();
@@ -208,6 +209,8 @@ class Guard implements vscode.Disposable, ViewModel {
     this.loadConfigs();
     this.fire();
     this.checkVisible();
+    // e.g. after Ignore: refresh the panel right away instead of leaving it empty until the next check
+    if (hadScan) this.checkAll(false).catch(() => { /* shown in the panel */ });
   }
 
   private allConfigs(): SftpConfig[] {
@@ -814,7 +817,7 @@ class Guard implements vscode.Disposable, ViewModel {
     for (const cfg of this.allConfigs()) {
       for (const e of this.store(cfg).list()) rows.push({ id: e.id, rel: e.rel, action: e.action, time: e.time, who: `${e.user}@${e.machine}`, size: e.size, note: e.note });
     }
-    return rows.sort((a, b) => b.time - a.time).slice(0, 50);
+    return rows.sort((a, b) => b.time - a.time).slice(0, 5000); // grouped by day in the view
   }
 
   backupUsage() {
@@ -892,7 +895,7 @@ class Guard implements vscode.Disposable, ViewModel {
     reg('sftpGuard.backup.openFolder', safe(() => this.openBackupFolder()));
     reg('sftpGuard.openSettings', () => vscode.commands.executeCommand('workbench.action.openSettings', '@ext:PaulSamy.sftp-sync-guard'));
     reg('sftpGuard.switchProfile', safe(() => this.switchProfile()));
-    reg('sftpGuard.ignorePath', (u?: vscode.Uri, sel?: vscode.Uri[]) => this.ignorePaths('ignore', u, sel).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
+    reg('sftpGuard.ignorePath', (u?: any, sel?: any[]) => this.ignorePaths('ignore', u, sel).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
     reg('sftpGuard.uploadOnce', (u?: vscode.Uri) => {
       const uri = u instanceof vscode.Uri ? u : vscode.window.activeTextEditor?.document.uri;
       if (uri) this.uploadOnce(uri).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`));
@@ -904,7 +907,7 @@ class Guard implements vscode.Disposable, ViewModel {
       if (this.bulkStop || this.scanStop) { this.bulkStop?.abort(); this.scanStop?.abort(); return; }
       vscode.window.setStatusBarMessage('SFTP Guard: nothing is running', 3000);
     });
-    reg('sftpGuard.ignoreExtension', (u?: vscode.Uri, sel?: vscode.Uri[]) => this.ignoreExtensions(u, sel).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
+    reg('sftpGuard.ignoreExtension', (u?: any, sel?: any[]) => this.ignoreExtensions(u, sel).catch((e) => vscode.window.showErrorMessage(`SFTP Guard: ${e.message}`)));
     reg('sftpGuard.setName', safe(async () => {
       const cur = this.yourName();
       const name = await vscode.window.showInputBox({ title: 'SFTP Guard: your name', value: cur, prompt: 'Shown to your teammate in Team Changes.', ignoreFocusOut: true });
@@ -1359,8 +1362,8 @@ class Guard implements vscode.Disposable, ViewModel {
   }
 
   /** Explorer right-click: add folders/files to the Ignore or Never Upload list. */
-  private async ignorePaths(kind: 'ignore' | 'neverUpload', clicked?: vscode.Uri, selected?: vscode.Uri[]) {
-    const uris = (selected?.length ? selected : clicked ? [clicked] : []).filter((u) => u.scheme === 'file');
+  private async ignorePaths(kind: 'ignore' | 'neverUpload', clicked?: any, selected?: any[]) {
+    const uris = Guard.clickedUris(clicked, selected);
     if (!uris.length) return;
     const add: string[] = [];
     for (const u of uris) {
@@ -1376,6 +1379,12 @@ class Guard implements vscode.Disposable, ViewModel {
     vscode.window.showInformationMessage(`SFTP Guard now ignores ${add.join(', ')}: not checked and not uploaded. Undo with "Manage Ignored Files".`);
   }
 
+  /** Files from a right-click: Explorer passes Uris, the SFTP Guard panel passes its rows. */
+  private static clickedUris(clicked?: any, selected?: any[]): vscode.Uri[] {
+    const list = selected?.length ? selected : clicked ? [clicked] : [];
+    return list.map((a) => uriFromArg(a)).filter((u): u is vscode.Uri => !!u && u.scheme === 'file');
+  }
+
   /** Turn "sql", ".sql" or "*.sql" into the pattern "*.sql". */
   private static extPattern(v: string): string | undefined {
     const e = v.trim().replace(/^\*?\.?/, '').toLowerCase();
@@ -1383,8 +1392,8 @@ class Guard implements vscode.Disposable, ViewModel {
   }
 
   /** Explorer right-click on a file: ignore every file with the same extension. */
-  private async ignoreExtensions(clicked?: vscode.Uri, selected?: vscode.Uri[]) {
-    const uris = (selected?.length ? selected : clicked ? [clicked] : []).filter((u) => u.scheme === 'file');
+  private async ignoreExtensions(clicked?: any, selected?: any[]) {
+    const uris = Guard.clickedUris(clicked, selected);
     const add = [...new Set(uris.map((u) => path.extname(u.fsPath)).filter(Boolean).map((e) => Guard.extPattern(e)!).filter(Boolean))];
     if (!add.length) { vscode.window.showInformationMessage('That file has no extension. Use "SFTP Guard: Ignore" to ignore just this file.'); return; }
     const list = [...new Set([...this.settings.ignore, ...add])];
