@@ -1198,8 +1198,9 @@ class Guard implements vscode.Disposable, ViewModel {
   }
 
   private bulkDownload(rows: Row[], totalBytes = 0) {
-    return this.runBulk('download', rows, totalBytes, async (r, via) => {
+    return this.runBulk('download', rows, totalBytes, async (r, via, stop) => {
       const data = await via.readFile(r.t.remotePath);
+      if (stop.aborted) return 0; // Stop was pressed while reading: write nothing
       if (data) await this.writeLocal(r.uri, r.t, data);
       return data?.length ?? 0;
     });
@@ -1216,10 +1217,11 @@ class Guard implements vscode.Disposable, ViewModel {
 
   /**
    * Download/upload many files: several at a time, each worker on its own connection, with a
-   * Stop button. One failed file doesn't stop the rest; Stop lets files already in flight finish
-   * (so nothing is left half-written) and starts no new ones.
+   * Stop button. One failed file doesn't stop the rest. Stop starts no new files. Downloads in
+   * progress are dropped at once (a file is read whole before anything is written here, so
+   * nothing is left half-written); uploads in progress finish, so no server file is half-written.
    */
-  private async runBulk(kind: 'download' | 'upload', rows: Row[], totalBytes: number, work: (r: Row, via: RemoteClient) => Promise<number>) {
+  private async runBulk(kind: 'download' | 'upload', rows: Row[], totalBytes: number, work: (r: Row, via: RemoteClient, stop: AbortSignal) => Promise<number>) {
     const n = rows.length, files = `${n} file${n === 1 ? '' : 's'}`;
     const size = totalBytes > 0 ? ` (${formatSize(totalBytes)})` : '';
     const page = this.settings.progressPage && n > 1
@@ -1232,6 +1234,18 @@ class Guard implements vscode.Disposable, ViewModel {
     const workers = Math.min(Math.max(1, this.settings.parallelConnections), n);
     let done = 0, next = 0;
     const failed: string[] = [];
+    const inFlight = new Set<string>();
+    const STOPPED = Symbol('stopped');
+    const stopped = new Promise<typeof STOPPED>((res) => ac.signal.addEventListener('abort', () => res(STOPPED), { once: true }));
+    const waitNote = () => {
+      if (!ac.signal.aborted || kind !== 'upload' || !inFlight.size) return;
+      const [first] = inFlight;
+      page?.stoppingNote(`Stopping: waiting for ${inFlight.size} upload${inFlight.size === 1 ? '' : 's'} in progress to finish (${first}${inFlight.size > 1 ? ', …' : ''}), so no server file is left half-written.`);
+    };
+    ac.signal.addEventListener('abort', () => {
+      this.log(`Stop pressed: ${done} of ${n} files done, ${inFlight.size} in progress${kind === 'download' && inFlight.size ? ' (dropped, nothing written)' : ''}.`);
+      waitNote();
+    }, { once: true });
     try {
       await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `SFTP Guard: ${kind === 'download' ? 'downloading' : 'uploading'}` }, async (prog) => {
         const worker = async (w: number) => {
@@ -1239,16 +1253,23 @@ class Guard implements vscode.Disposable, ViewModel {
             const r = rows[next++];
             const via = await this.pooled(r.t.cfg, w, pools);
             prog.report({ message: r.t.rel });
+            inFlight.add(r.t.rel);
             try {
               const bad = kind === 'download' && process.platform === 'win32' && !fs.existsSync(r.uri.fsPath) ? windowsNameProblem(r.t.rel) : undefined;
               if (bad) throw new Error(`Windows doesn't allow ${bad} in a file name`);
-              const b = await this.fileLock(r.uri.fsPath, () => work(r, via));
+              const job = this.fileLock(r.uri.fsPath, () => work(r, via, ac.signal));
+              // a download is dropped the moment Stop is pressed; an upload is always let finish
+              const b = kind === 'download' ? await Promise.race([job, stopped]) : await job;
+              if (b === STOPPED) { job.catch(() => { /* dropped after Stop */ }); break; }
               done++;
               page?.step(r.t.rel, b);
             } catch (e: any) {
               failed.push(r.t.rel);
               this.log(`${kind === 'download' ? 'Download' : 'Upload'} of ${r.t.rel} failed: ${e.message}`);
               page?.step(r.t.rel, 0);
+            } finally {
+              inFlight.delete(r.t.rel);
+              waitNote();
             }
           }
         };
@@ -1260,7 +1281,7 @@ class Guard implements vscode.Disposable, ViewModel {
     }
     const verb = kind === 'download' ? 'Downloaded' : 'Uploaded', where = kind === 'download' ? 'from the server' : 'to the server';
     let msg: string, status: 'ok' | 'stopped' | 'errors' = 'ok';
-    if (ac.signal.aborted) { status = 'stopped'; msg = `Stopped. ${verb} ${done} of ${n} files ${where}; the others were not touched.`; }
+    if (ac.signal.aborted) { status = 'stopped'; msg = `Stopped. ${verb} ${done} of ${n} files ${where}; the others were not touched.`; this.log(msg); }
     else if (failed.length) { status = 'errors'; msg = `${verb} ${done} of ${n} files. ${failed.length} failed: ${failed.slice(0, 3).join(', ')}${failed.length > 3 ? ', …' : ''} (details in the SFTP Guard output).`; }
     else msg = `${verb} ${files} ${where}.`;
     if (page) page.finish(msg, status);

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.10
+
+- **Stop ends a download right away.** Before, Stop waited for the files already downloading to finish. On a slow connection, or when a transfer hung, the page stayed on "Stopping…" for minutes or forever. Files that were still downloading are dropped and nothing of them is written, because a file is only saved once it has fully arrived.
+- Stopping an upload still lets the files in progress finish, so no server file is left half-written. The page now says which files it is waiting for.
+- The SFTP Guard output notes when Stop was pressed and how far the download or upload got.
+
 ## 0.5.9
 
 - **Ignore from the SFTP Guard panel.** Right-click a file in Your changes, Different, Teammate changed or Both changed → **SFTP Guard: Ignore** or **Ignore This File Type**. Select several files to ignore them all at once. The panel re-checks right away instead of going empty until the next check.

@@ -34,6 +34,9 @@ export class SyncProgress {
     return true;
   }
 
+  /** While stopping: say what it is still waiting for. */
+  stoppingNote(text: string) { if (this.stopped && !this.doneMsg) this.post({ type: 'stopping', note: text }); }
+
   private requestStop() {
     if (this.stopped) return;
     this.stopped = true;
@@ -347,7 +350,7 @@ function html(nonce: string): string {
       requestAnimationFrame(animate);
     } else if (m.type === 'stopping') {
       const stop = $('stop'); stop.disabled = true; stop.textContent = 'Stopping…';
-      $('file').textContent = 'Stopping after the files in progress finish…';
+      $('file').textContent = m.note || 'Stopping after the files in progress finish…';
     } else if (m.type === 'done') {
       root.classList.remove('indet'); root.classList.add('finished', m.ok ? 'ok' : 'bad');
       target = 100; requestAnimationFrame(animate);

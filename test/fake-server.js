@@ -7,7 +7,8 @@ const { Server, utils: { generateKeyPairSync, parseKey, sftp: { STATUS_CODE, OPE
 const BASH = process.env.TEST_BASH || (process.platform === 'win32' ? 'C:\\Program Files\\Git\\usr\\bin\\bash.exe' : 'bash');
 const toLocal = (p) => p.replace(/^\/([a-zA-Z])\//, '$1:/');
 
-function start({ port, user, password, allowExec = true }) {
+/** stallReads(path): true = never answer reads of that file (to test Stop on a hung transfer). */
+function start({ port, user, password, allowExec = true, stallReads }) {
   // a freshly generated key occasionally fails to parse; make a new one until it does
   let hostKey;
   for (let i = 0; i < 10; i++) {
@@ -31,7 +32,7 @@ function start({ port, user, password, allowExec = true }) {
           p.stderr.pipe(stream.stderr, { end: false });
           p.on('close', (code) => { stream.exit(code ?? 0); stream.end(); });
         });
-        session.on('sftp', (accept) => sftpHandler(accept()));
+        session.on('sftp', (accept) => sftpHandler(accept(), stallReads));
       });
     });
     client.on('error', () => {});
@@ -39,7 +40,7 @@ function start({ port, user, password, allowExec = true }) {
   return new Promise((res) => server.listen(port, '127.0.0.1', () => res(server)));
 }
 
-function sftpHandler(s) {
+function sftpHandler(s, stallReads) {
   const handles = new Map();
   let next = 0;
   const newHandle = (v) => { const b = Buffer.alloc(4); b.writeUInt32BE(next); handles.set(next++, v); return b; };
@@ -50,10 +51,11 @@ function sftpHandler(s) {
   s.on('OPEN', (id, filename, flags) => {
     let f = 'r';
     if (flags & OPEN_MODE.WRITE) f = flags & OPEN_MODE.APPEND ? 'a' : (flags & OPEN_MODE.TRUNC || flags & OPEN_MODE.CREAT) ? 'w' : 'r+';
-    fs.open(toLocal(filename), f, (e, fd) => (e ? fail(id, e) : s.handle(id, newHandle({ fd }))));
+    fs.open(toLocal(filename), f, (e, fd) => (e ? fail(id, e) : s.handle(id, newHandle({ fd, stall: !!(stallReads && stallReads(filename)) }))));
   });
   s.on('READ', (id, h, offset, len) => {
-    const { fd } = get(h); const buf = Buffer.alloc(len);
+    const { fd, stall } = get(h); if (stall) return; // hung transfer
+    const buf = Buffer.alloc(len);
     fs.read(fd, buf, 0, len, offset, (e, n) => (e ? fail(id, e) : n === 0 ? s.status(id, STATUS_CODE.EOF) : s.data(id, buf.subarray(0, n))));
   });
   s.on('WRITE', (id, h, offset, data) => {
