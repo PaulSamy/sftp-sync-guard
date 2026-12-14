@@ -52,7 +52,40 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {
+  const flushed = guard?.flushBases();
   guard?.dispose();
+  return flushed;
+}
+
+/**
+ * Result of a full check: the out-of-sync rows, looked up by path in O(1). Rows removed after a
+ * download are dropped from the list the next time it is read (one pass, not one per file).
+ */
+class ScanResult {
+  private list: Row[];
+  private byPath = new Map<string, Row>();
+  private dirty = false;
+  readonly at = Date.now();
+
+  constructor(rows: Row[], readonly total: number, readonly badNames: string[]) {
+    this.list = rows;
+    for (const r of rows) this.byPath.set(r.uri.fsPath, r);
+  }
+
+  get rows(): Row[] {
+    if (this.dirty) { this.list = this.list.filter((r) => this.byPath.get(r.uri.fsPath) === r); this.dirty = false; }
+    return this.list;
+  }
+
+  get(fsPath: string): Row | undefined { return this.byPath.get(fsPath); }
+
+  remove(fsPath: string) { if (this.byPath.delete(fsPath)) this.dirty = true; }
+
+  add(r: Row) {
+    if (this.byPath.has(r.uri.fsPath)) this.remove(r.uri.fsPath);
+    this.byPath.set(r.uri.fsPath, r);
+    this.list.push(r);
+  }
 }
 
 class Guard implements vscode.Disposable, ViewModel {
@@ -89,7 +122,11 @@ class Guard implements vscode.Disposable, ViewModel {
   private teamStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 49);
   private changed = new vscode.EventEmitter<void>();
   readonly onDidChange = this.changed.event;
-  private scan?: { rows: Row[]; total: number; at: number; badNames: string[] };
+  private scan?: ScanResult;
+  private fireTimer?: NodeJS.Timeout;
+  private pendingBase = new Map<string, string | undefined>();
+  private baseTimer?: NodeJS.Timeout;
+  private baseSaving: Promise<unknown> = Promise.resolve();
   private scanning?: Promise<void>;
   /** The running check's progress page (filled in later if someone asks to see it). */
   private scanPage?: ScanPage;
@@ -165,6 +202,7 @@ class Guard implements vscode.Disposable, ViewModel {
       deepCheckHours: c.get<number>('deepCheckHours', 24),
       progressPage: c.get<boolean>('progressPage', true),
       parallelConnections: Math.min(8, Math.max(1, c.get<number>('parallelConnections', 4))),
+      batchDownloads: c.get<boolean>('batchDownloads', true),
       backupEnabled: c.get<boolean>('backup.enabled', true),
       changelogEnabled: c.get<boolean>('changelog.enabled', true),
       changelogFile: c.get<string>('changelog.remoteFile', ''),
@@ -273,8 +311,34 @@ class Guard implements vscode.Disposable, ViewModel {
 
   // base hash = server hash when this machine last downloaded/uploaded the file
   private baseKey(t: Target) { return `base:${t.cfg.key}|${t.rel}`; }
-  private getBase(t: Target) { return this.ctx.workspaceState.get<string>(this.baseKey(t)); }
-  private setBase(t: Target, h: string | null | undefined) { return this.ctx.workspaceState.update(this.baseKey(t), h ?? undefined); }
+  private getBase(t: Target): string | undefined {
+    const k = this.baseKey(t);
+    return this.pendingBase.has(k) ? this.pendingBase.get(k) : this.ctx.workspaceState.get<string>(k);
+  }
+
+  /**
+   * Record the last synced hash. Kept in memory at once and saved to VS Code's storage in one go
+   * every half second: each save sends the whole storage between processes, so saving per file
+   * made a 10,000-file download crawl.
+   */
+  private setBase(t: Target, h: string | null | undefined): Promise<void> {
+    this.pendingBase.set(this.baseKey(t), h ?? undefined);
+    if (!this.baseTimer) this.baseTimer = setTimeout(() => { void this.flushBases(); }, 500);
+    return Promise.resolve();
+  }
+
+  /** Save pending sync records now; resolves when these and any save already under way are done. */
+  flushBases(): Promise<unknown> {
+    if (this.baseTimer) { clearTimeout(this.baseTimer); this.baseTimer = undefined; }
+    if (this.pendingBase.size) {
+      const entries = [...this.pendingBase];
+      this.pendingBase.clear();
+      // all updates in one go: VS Code sends them together
+      const p = Promise.all(entries.map(([k, v]) => this.ctx.workspaceState.update(k, v))).catch((e) => this.log(`Saving sync records failed: ${e.message}`));
+      this.baseSaving = Promise.all([this.baseSaving, p]);
+    }
+    return this.baseSaving;
+  }
 
   private localHash(fsPath: string): string | null {
     try { return sha256(fs.readFileSync(fsPath), this.settings.ignoreLineEndings); } catch { return null; }
@@ -520,12 +584,19 @@ class Guard implements vscode.Disposable, ViewModel {
     const key = uri.fsPath;
     const openDoc = vscode.workspace.textDocuments.find((d) => d.uri.fsPath === key);
     if (openDoc?.isDirty) this.backup(t, 'local-replaced', Buffer.from(openDoc.getText(), 'utf8'), 'unsaved changes');
+    if (fs.existsSync(key)) {
+      try {
+        const old = fs.readFileSync(key);
+        if (!old.equals(data)) this.backup(t, 'local-replaced', old);
+      } catch { /* unreadable: nothing to keep */ }
+    }
     try {
-      const old = fs.readFileSync(key);
-      if (!old.equals(data)) this.backup(t, 'local-replaced', old);
-    } catch { /* new local file */ }
-    await fs.promises.mkdir(path.dirname(key), { recursive: true });
-    await fs.promises.writeFile(key, data);
+      await fs.promises.writeFile(key, data);
+    } catch (e: any) {
+      if (e.code !== 'ENOENT') throw e;
+      await fs.promises.mkdir(path.dirname(key), { recursive: true }); // only when the folder is missing
+      await fs.promises.writeFile(key, data);
+    }
     this.backup(t, 'downloaded', data);
     const h = sha256(data, this.settings.ignoreLineEndings);
     await this.setBase(t, h);
@@ -1065,7 +1136,7 @@ class Guard implements vscode.Disposable, ViewModel {
       }
     });
 
-    this.scan = { rows, total, at: Date.now(), badNames };
+    this.scan = new ScanResult(rows, total, badNames);
     this.pruneBackups();
     this.refreshTeam(true);
     this.log(`Check all: ${total} files, ${rows.length} out of sync`);
@@ -1181,7 +1252,13 @@ class Guard implements vscode.Disposable, ViewModel {
   scanResult() { return this.scan; }
   isScanning() { return !!this.scanning; }
 
+  /** Redraw the panel, Explorer marks and Backups: at most every 150 ms (a bulk download changes thousands of files). */
   private fire() {
+    if (this.fireTimer) return;
+    this.fireTimer = setTimeout(() => { this.fireTimer = undefined; this.fireNow(); }, 150);
+  }
+
+  private fireNow() {
     if (!this.tree) return;
     const n = this.tree.attentionCount();
     this.view.badge = n ? { value: n, tooltip: `${n} file(s) out of sync with the server` } : undefined;
@@ -1194,7 +1271,7 @@ class Guard implements vscode.Disposable, ViewModel {
   private stateOf(fsPath: string): SyncState | undefined {
     const fi = this.info.get(fsPath);
     if (fi && fi.state !== 'checking' && fi.state !== 'offline') return fi.state;
-    return this.scan?.rows.find((r) => r.uri.fsPath === fsPath)?.state;
+    return this.scan?.get(fsPath)?.state;
   }
 
   private bulkDownload(rows: Row[], totalBytes = 0) {
@@ -1213,6 +1290,35 @@ class Guard implements vscode.Disposable, ViewModel {
       await this.guardedUpload(r.uri, { ...r.t, via }, force);
       try { return fs.statSync(r.uri.fsPath).size; } catch { return 0; }
     });
+  }
+
+  /**
+   * Split a download into jobs: small files go in batches (one compressed stream each), big
+   * files and files of unknown size one by one. Batches come first. Batch size spreads the
+   * files over all connections: 50 to 500 files, at most 20 MB.
+   */
+  static batchJobs(rows: Row[], connections = 4): ({ batch: Row[] } | { row: Row })[] {
+    const SMALL = 10 * 1024 * 1024, MAX_BYTES = 20 * 1024 * 1024;
+    const smallCount = rows.filter((r) => r.size !== undefined && r.size <= SMALL).length;
+    const MAX_FILES = Math.min(500, Math.max(50, Math.ceil(smallCount / Math.max(1, connections))));
+    const batches: { batch: Row[] }[] = [], singles: { row: Row }[] = [];
+    const open = new Map<string, { batch: Row[]; bytes: number }>();
+    for (const r of rows) {
+      const winBad = process.platform === 'win32' && windowsNameProblem(r.t.rel);
+      if (r.size === undefined || r.size > SMALL || winBad) { singles.push({ row: r }); continue; }
+      let cur = open.get(r.t.cfg.key);
+      if (!cur || cur.batch.length >= MAX_FILES || cur.bytes + r.size > MAX_BYTES) {
+        cur = { batch: [], bytes: 0 };
+        open.set(r.t.cfg.key, cur);
+        batches.push(cur);
+      }
+      cur.batch.push(r);
+      cur.bytes += r.size;
+    }
+    // a "batch" of one file is just a file
+    const jobs: ({ batch: Row[] } | { row: Row })[] = [];
+    for (const b of batches) jobs.push(b.batch.length > 1 ? { batch: b.batch } : { row: b.batch[0] });
+    return [...jobs, ...singles];
   }
 
   /**
@@ -1235,6 +1341,7 @@ class Guard implements vscode.Disposable, ViewModel {
     let done = 0, next = 0;
     const failed: string[] = [];
     const inFlight = new Set<string>();
+    const jobs = kind === 'download' && this.settings.batchDownloads ? Guard.batchJobs(rows, workers) : rows.map((row) => ({ row }));
     const STOPPED = Symbol('stopped');
     const stopped = new Promise<typeof STOPPED>((res) => ac.signal.addEventListener('abort', () => res(STOPPED), { once: true }));
     const waitNote = () => {
@@ -1248,32 +1355,79 @@ class Guard implements vscode.Disposable, ViewModel {
     }, { once: true });
     try {
       await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `SFTP Guard: ${kind === 'download' ? 'downloading' : 'uploading'}` }, async (prog) => {
+        /** One file on its own. False once Stop was pressed. */
+        const doOne = async (r: Row, via: RemoteClient): Promise<boolean> => {
+          prog.report({ message: r.t.rel });
+          inFlight.add(r.t.rel);
+          try {
+            const bad = kind === 'download' && process.platform === 'win32' && !fs.existsSync(r.uri.fsPath) ? windowsNameProblem(r.t.rel) : undefined;
+            if (bad) throw new Error(`Windows doesn't allow ${bad} in a file name`);
+            const job = this.fileLock(r.uri.fsPath, () => work(r, via, ac.signal));
+            // a download is dropped the moment Stop is pressed; an upload is always let finish
+            const b = kind === 'download' ? await Promise.race([job, stopped]) : await job;
+            if (b === STOPPED) { job.catch(() => { /* dropped after Stop */ }); return false; }
+            done++;
+            page?.step(r.t.rel, b);
+          } catch (e: any) {
+            failed.push(r.t.rel);
+            this.log(`${kind === 'download' ? 'Download' : 'Upload'} of ${r.t.rel} failed: ${e.message}`);
+            page?.step(r.t.rel, 0);
+          } finally {
+            inFlight.delete(r.t.rel);
+            waitNote();
+          }
+          return !ac.signal.aborted;
+        };
+
+        /**
+         * Many small files in one compressed stream: each is written as soon as it has arrived.
+         * Whatever the stream didn't bring (or a server that can't do it) goes one by one.
+         */
+        const doBatch = async (b: Row[], via: RemoteClient): Promise<boolean> => {
+          const byRel = new Map(b.map((r) => [r.t.rel, r] as const));
+          for (const r of b) inFlight.add(r.t.rel);
+          prog.report({ message: `${b.length} files in one batch` });
+          let got: Set<string> | undefined;
+          try {
+            const p = via.downloadBatch(b[0].t.cfg.remotePath, b.map((r) => r.t.rel), async (rel, data) => {
+              const r = byRel.get(rel)!;
+              inFlight.delete(rel);
+              if (ac.signal.aborted) return;
+              try {
+                await this.fileLock(r.uri.fsPath, () => this.writeLocal(r.uri, r.t, data));
+                done++;
+                page?.step(rel, data.length);
+              } catch (e: any) {
+                failed.push(rel);
+                this.log(`Download of ${rel} failed: ${e.message}`);
+                page?.step(rel, 0);
+              }
+            }, ac.signal);
+            const res = await Promise.race([p, stopped]);
+            if (res === STOPPED) { p.catch(() => { /* dropped after Stop */ }); return false; }
+            got = res;
+          } catch (e: any) {
+            if (ac.signal.aborted) return false;
+            this.log(`Batch download failed (${e.message}); downloading those ${b.length} files one by one.`);
+          }
+          for (const r of b) {
+            if (got?.has(r.t.rel)) continue;
+            inFlight.delete(r.t.rel);
+            if (ac.signal.aborted || !(await doOne(r, via))) return false;
+          }
+          return true;
+        };
+
         const worker = async (w: number) => {
-          while (next < rows.length && !ac.signal.aborted) {
-            const r = rows[next++];
-            const via = await this.pooled(r.t.cfg, w, pools);
-            prog.report({ message: r.t.rel });
-            inFlight.add(r.t.rel);
-            try {
-              const bad = kind === 'download' && process.platform === 'win32' && !fs.existsSync(r.uri.fsPath) ? windowsNameProblem(r.t.rel) : undefined;
-              if (bad) throw new Error(`Windows doesn't allow ${bad} in a file name`);
-              const job = this.fileLock(r.uri.fsPath, () => work(r, via, ac.signal));
-              // a download is dropped the moment Stop is pressed; an upload is always let finish
-              const b = kind === 'download' ? await Promise.race([job, stopped]) : await job;
-              if (b === STOPPED) { job.catch(() => { /* dropped after Stop */ }); break; }
-              done++;
-              page?.step(r.t.rel, b);
-            } catch (e: any) {
-              failed.push(r.t.rel);
-              this.log(`${kind === 'download' ? 'Download' : 'Upload'} of ${r.t.rel} failed: ${e.message}`);
-              page?.step(r.t.rel, 0);
-            } finally {
-              inFlight.delete(r.t.rel);
-              waitNote();
-            }
+          while (next < jobs.length && !ac.signal.aborted) {
+            const j = jobs[next++];
+            const first = 'batch' in j ? j.batch[0] : j.row;
+            const via = await this.pooled(first.t.cfg, w, pools);
+            const goOn = 'batch' in j ? await doBatch(j.batch, via) : await doOne(j.row, via);
+            if (!goOn) break;
           }
         };
-        await Promise.all(Array.from({ length: workers }, (_, w) => worker(w)));
+        await Promise.all(Array.from({ length: Math.min(workers, jobs.length) }, (_, w) => worker(w)));
       });
     } finally {
       for (const list of pools.values()) for (const c of new Set(list.slice(1))) if (c !== list[0]) c.close();
@@ -1284,6 +1438,7 @@ class Guard implements vscode.Disposable, ViewModel {
     if (ac.signal.aborted) { status = 'stopped'; msg = `Stopped. ${verb} ${done} of ${n} files ${where}; the others were not touched.`; this.log(msg); }
     else if (failed.length) { status = 'errors'; msg = `${verb} ${done} of ${n} files. ${failed.length} failed: ${failed.slice(0, 3).join(', ')}${failed.length > 3 ? ', …' : ''} (details in the SFTP Guard output).`; }
     else msg = `${verb} ${files} ${where}.`;
+    await this.flushBases();
     if (page) page.finish(msg, status);
     else if (status === 'ok') vscode.window.showInformationMessage(msg);
     else vscode.window.showWarningMessage(msg);
@@ -1509,14 +1664,14 @@ class Guard implements vscode.Disposable, ViewModel {
   private setInfo(key: string, fi: FileInfo) {
     this.info.set(key, fi);
     if (this.scan && fi.state !== 'checking' && fi.state !== 'offline') {
-      const i = this.scan.rows.findIndex((r) => r.uri.fsPath === key);
-      if (i >= 0) {
-        if (fi.state === 'synced') this.scan.rows.splice(i, 1);
-        else this.scan.rows[i].state = fi.state;
+      const row = this.scan.get(key);
+      if (row) {
+        if (fi.state === 'synced') this.scan.remove(key);
+        else row.state = fi.state;
       } else if (fi.state !== 'synced') {
         const uri = vscode.Uri.file(key);
         const t = this.target(uri);
-        if (t) this.scan.rows.push({ t, state: fi.state, rel: t.rel, uri });
+        if (t) this.scan.add({ t, state: fi.state, rel: t.rel, uri });
       }
     }
     this.fire();
@@ -1545,6 +1700,7 @@ class Guard implements vscode.Disposable, ViewModel {
   }
 
   dispose() {
+    if (this.fireTimer) clearTimeout(this.fireTimer);
     if (this.timer) clearInterval(this.timer);
     if (this.scanTimer) clearInterval(this.scanTimer);
     for (const c of this.clients.values()) c.close();

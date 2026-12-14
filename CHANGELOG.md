@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- **Download all is many times faster with many small files.** Small files (up to 10 MB each) now come down in batches: the server packs up to 500 of them into one compressed stream, and each file is saved as soon as it arrives. Before, every file waited for the server several times. In a test with 60 ms between this PC and the server, 600 small files took 0.9 s instead of 40 s, and 10,000 files took about 9 s. Batches spread over all connections. Big files still go one by one.
+- Nothing is written on the server for this: the packed files stream straight back over SSH. Servers without GNU tar, or accounts without a shell, download files one by one as before. Turn batching off with `sftpGuard.batchDownloads`.
+- Stop works in the middle of a batch: files that already arrived are kept whole, and the rest is not written.
+- Large downloads no longer slow down as they go. The panel and Explorer marks now redraw a few times a second instead of after every file, and sync records are saved together instead of one at a time. That one-at-a-time saving was the biggest cost on projects with tens of thousands of files.
+
 ## 0.5.10
 
 - **Stop ends a download right away.** Before, Stop waited for the files already downloading to finish. On a slow connection, or when a transfer hung, the page stayed on "Stopping…" for minutes or forever. Files that were still downloading are dropped and nothing of them is written, because a file is only saved once it has fully arrived.

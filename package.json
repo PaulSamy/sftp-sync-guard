@@ -319,6 +319,11 @@
           "minimum": 0,
           "description": "Close the progress page this many seconds after it finishes successfully (0 = keep it open). Moving the mouse over it keeps it open."
         },
+        "sftpGuard.batchDownloads": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Download all sends small files (up to 10 MB each) in batches: the server packs up to 500 of them into one compressed stream, and each file is saved as soon as it arrives. Much faster for many small files, which otherwise each wait for the server. Needs a server with a shell and GNU tar (most Linux servers); otherwise files go one by one as before. Turn off to always download files one by one."
+        },
         "sftpGuard.parallelConnections": {
           "type": "number",
           "default": 4,
@@ -562,7 +567,7 @@
     "compile": "tsc -p .",
     "watch": "tsc -w -p .",
     "package": "vsce package",
-    "test": "npm run compile && node test/backup.js && node test/run.js && node test/fastscan.js && node test/ignore.js && node test/notes.js && node test/queue.js",
+    "test": "npm run compile && node test/backup.js && node test/run.js && node test/fastscan.js && node test/ignore.js && node test/notes.js && node test/queue.js && node test/tar.js",
     "release": "npm version patch -m \"Release v%s\" && git push --follow-tags",
     "release:minor": "npm version minor -m \"Release v%s\" && git push --follow-tags",
     "test:network": "npm run compile && node test/updater-fallback.js"

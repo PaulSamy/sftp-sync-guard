@@ -6,6 +6,7 @@ import * as path from 'path';
 import { Client, SFTPWrapper, ConnectConfig } from 'ssh2';
 import { SftpConfig } from './config';
 import { sha256 } from './state';
+import { TarGzReader } from './tarstream';
 
 export interface Credentials {
   password?: string;
@@ -18,6 +19,8 @@ export function shQuote(s: string): string {
 
 const HASH_FN = `H(){ if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; }`;
 const HEX64 = /^[0-9a-f]{64}$/;
+/** Per server: can it stream tar batches? (unknown until the first try) */
+const TAR_SUPPORT = new Map<string, boolean>();
 
 export class RemoteClient {
   private client?: Client;
@@ -131,6 +134,68 @@ export class RemoteClient {
         stream.on('data', (d: Buffer) => out.push(d));
         stream.stderr.on('data', (d: Buffer) => (errOut += d.toString('utf8')));
         stream.on('close', (code: number) => resolve({ code: code ?? 0, stdout: Buffer.concat(out).toString('utf8'), stderr: errOut }));
+        stream.end(input);
+      });
+    });
+  }
+
+  /**
+   * Batched download: the server packs `rels` (paths under `root`) into one gzip-compressed tar
+   * stream; each file is handed to `onFile` as soon as it has fully arrived. Returns the names
+   * received, or undefined if this server can't do it (no shell, or no GNU tar): then download
+   * those files one by one. Files missing from the result (deleted meanwhile, unreadable, or the
+   * stream was cut) should also be fetched one by one.
+   */
+  async downloadBatch(root: string, rels: string[], onFile: (rel: string, data: Buffer) => Promise<void> | void, signal?: AbortSignal): Promise<Set<string> | undefined> {
+    const key = `${this.cfg.username}@${this.cfg.host}:${this.cfg.port}`;
+    if (this.canExec === false || TAR_SUPPORT.get(key) === false || !rels.length) return undefined;
+    const want = new Set(rels);
+    const got = new Set<string>();
+    const reader = new TarGzReader(async (f) => {
+      // only files we asked for, by their exact name: nothing else is ever written
+      if (!want.has(f.name) || got.has(f.name) || signal?.aborted) return;
+      got.add(f.name);
+      await onFile(f.name, f.data);
+    });
+    // "./" in front so a name starting with "-" is never read as an option
+    const list = Buffer.from(rels.map((r) => './' + r).join('\0') + '\0', 'utf8');
+    const cmd = `cd ${shQuote(root)} && tar -czf - --format=gnu --no-recursion --null -T -`;
+    let r: { code: number; stderr: string } | undefined;
+    try {
+      r = await this.execStream(cmd, list, (d) => reader.push(d), signal);
+    } catch (e) {
+      reader.abort();
+      await reader.end().catch(() => undefined);
+      throw e;
+    }
+    if (!r) return undefined;
+    let complete = false;
+    try { ({ complete } = await reader.end()); } catch (e: any) { this.log(`Batch download stream error: ${e.message}`); }
+    if (!got.size && r.code !== 0 && !complete) {
+      // tar missing or too old (e.g. BusyBox): don't try again this session
+      TAR_SUPPORT.set(key, false);
+      this.log(`Batched downloads not available on this server (${(r.stderr.trim().split('\n')[0] || `exit ${r.code}`).slice(0, 200)}); downloading files one by one.`);
+      return undefined;
+    }
+    TAR_SUPPORT.set(key, true);
+    if (got.size < want.size && r.stderr.trim()) this.log(`Batch: ${want.size - got.size} file(s) not in the stream (${r.stderr.trim().split('\n')[0].slice(0, 200)}); fetching them one by one.`);
+    return got;
+  }
+
+  /** Run a command with `input` on stdin, handing stdout to `onData` as it arrives. */
+  private async execStream(cmd: string, input: Buffer, onData: (d: Buffer) => void, signal?: AbortSignal): Promise<{ code: number; stderr: string } | undefined> {
+    if (this.canExec === false) return undefined;
+    const c = await this.connect();
+    return new Promise((resolve, reject) => {
+      c.exec(cmd, (err, stream) => {
+        if (err) return reject(err);
+        let errOut = '';
+        const abort = () => { try { stream.signal?.('TERM'); } catch { /* not supported */ } stream.close(); reject(new Error('Stopped')); };
+        if (signal?.aborted) return abort();
+        signal?.addEventListener('abort', abort, { once: true });
+        stream.on('data', (d: Buffer) => onData(d));
+        stream.stderr.on('data', (d: Buffer) => { if (errOut.length < 4000) errOut += d.toString('utf8'); });
+        stream.on('close', (code: number) => { signal?.removeEventListener('abort', abort); resolve({ code: code ?? 0, stderr: errOut }); });
         stream.end(input);
       });
     });

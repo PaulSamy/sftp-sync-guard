@@ -147,7 +147,9 @@ Open them with the ⚙ button at the top of the SFTP Guard panel, or with Ctrl+,
 | `sftpGuard.progressPage` | `true` | Show the animated progress page for Download all, Upload all, Check All and Deep Check |
 | `sftpGuard.progressAutoCloseSeconds` | `3` | Close the progress page this many seconds after it finishes. `0` keeps it open. |
 | `sftpGuard.explorerBadges` | `true` | Show ↓ ! ? ↑ + marks in the Explorer and on tabs |
-| `sftpGuard.scanPrune` | `[".git","node_modules"]` | Folder names skipped by *Check All Files* |
+| `sftpGuard.scanPrune` | `[".git","node_modules"]` | Folder names skipped by *Check All Files*, at any depth (e.g. add `vendor`) |
+| `sftpGuard.parallelConnections` | `4` | Connections used at once by Download all and Upload all (1–8) |
+| `sftpGuard.batchDownloads` | `true` | Download all sends small files in compressed batches (one stream for up to 500 files). Turn off to download files one by one. |
 | `sftpGuard.yourName` | `""` | Your name in the team changelog. Empty means your Git name, then your Windows user. |
 | `sftpGuard.changelog.enabled` | `true` | Record uploads in the shared changelog on the server |
 | `sftpGuard.changelog.remoteFile` | `""` | Changelog path on the server. Empty means `~/.sftp-guard/changelog-<project>.jsonl`. |
@@ -169,6 +171,8 @@ The guard also follows the `ignore` and `ignoreFile` settings in sftp.json.
 ## Server requirements
 
 Any Linux server with `sha256sum` (coreutils) or `shasum`. An account that can only do SFTP (no shell) still works: the extension downloads the file and hashes it locally, which is slower.
+
+Batched downloads use GNU `tar` and `gzip` on the server (standard on Linux). The server streams the packed files straight back over SSH: nothing is written on the server's disk. Without GNU tar, files are downloaded one by one.
 
 ## Commands
 

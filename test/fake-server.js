@@ -7,8 +7,11 @@ const { Server, utils: { generateKeyPairSync, parseKey, sftp: { STATUS_CODE, OPE
 const BASH = process.env.TEST_BASH || (process.platform === 'win32' ? 'C:\\Program Files\\Git\\usr\\bin\\bash.exe' : 'bash');
 const toLocal = (p) => p.replace(/^\/([a-zA-Z])\//, '$1:/');
 
-/** stallReads(path): true = never answer reads of that file (to test Stop on a hung transfer). */
-function start({ port, user, password, allowExec = true, stallReads }) {
+/**
+ * stallReads(path): true = never answer reads of that file (to test Stop on a hung transfer).
+ * latencyMs: delay every SFTP reply and command start, like a server far away.
+ */
+function start({ port, user, password, allowExec = true, stallReads, latencyMs = 0 }) {
   // a freshly generated key occasionally fails to parse; make a new one until it does
   let hostKey;
   for (let i = 0; i < 10; i++) {
@@ -26,13 +29,16 @@ function start({ port, user, password, allowExec = true, stallReads }) {
         session.on('exec', (accept, reject, info) => {
           if (!allowExec) return reject();
           const stream = accept();
-          const p = spawn(BASH, ['-c', info.command]);
-          stream.pipe(p.stdin).on('error', () => {});
-          p.stdout.pipe(stream, { end: false });
-          p.stderr.pipe(stream.stderr, { end: false });
-          p.on('close', (code) => { stream.exit(code ?? 0); stream.end(); });
+          const run = () => {
+            const p = spawn(BASH, ['-c', info.command]);
+            stream.pipe(p.stdin).on('error', () => {});
+            p.stdout.pipe(stream, { end: false });
+            p.stderr.pipe(stream.stderr, { end: false });
+            p.on('close', (code) => { stream.exit(code ?? 0); stream.end(); });
+          };
+          if (latencyMs) setTimeout(run, latencyMs); else run();
         });
-        session.on('sftp', (accept) => sftpHandler(accept(), stallReads));
+        session.on('sftp', (accept) => sftpHandler(accept(), stallReads, latencyMs));
       });
     });
     client.on('error', () => {});
@@ -40,7 +46,13 @@ function start({ port, user, password, allowExec = true, stallReads }) {
   return new Promise((res) => server.listen(port, '127.0.0.1', () => res(server)));
 }
 
-function sftpHandler(s, stallReads) {
+function sftpHandler(s, stallReads, latencyMs) {
+  if (latencyMs) {
+    for (const m of ['status', 'data', 'handle', 'attrs', 'name']) {
+      const orig = s[m].bind(s);
+      s[m] = (...a) => { setTimeout(() => orig(...a), latencyMs); return true; };
+    }
+  }
   const handles = new Map();
   let next = 0;
   const newHandle = (v) => { const b = Buffer.alloc(4); b.writeUInt32BE(next); handles.set(next++, v); return b; };
