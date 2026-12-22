@@ -157,6 +157,12 @@
         "title": "SFTP Guard: Ignore"
       },
       {
+        "command": "sftpGuard.toggleLiveSync",
+        "title": "Turn Live Sync On/Off",
+        "category": "SFTP Guard",
+        "icon": "$(radio-tower)"
+      },
+      {
         "command": "sftpGuard.uploadOnce",
         "title": "Upload Once (Ignored File)",
         "category": "SFTP Guard"
@@ -318,6 +324,12 @@
           "default": 3,
           "minimum": 0,
           "description": "Close the progress page this many seconds after it finishes successfully (0 = keep it open). Moving the mouse over it keeps it open."
+        },
+        "sftpGuard.liveSync": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "markdownDescription": "**Live sync** for working on the same project at the same time. Every file that changes on this PC, also from other programs like Android Studio or git, uploads by itself after the usual check. Your teammate's uploads download by themselves about a second later, through a live connection to the server. Files changed on both sides, or with unsaved edits, are left for you to compare. An empty file is never uploaded over a server copy that has content. Ignored folders and the folder names in `sftpGuard.scanPrune` (`node_modules`, `.git`, …) are skipped. Deletes are not synced. Turn on per project: **SFTP Guard: Turn Live Sync On/Off**."
         },
         "sftpGuard.batchDownloads": {
           "type": "boolean",

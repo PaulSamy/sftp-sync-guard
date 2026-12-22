@@ -182,6 +182,11 @@ export class RemoteClient {
     return got;
   }
 
+  /** Run a long-lived command (e.g. tail -F), handing its output to `onData` until it ends or `signal` stops it. */
+  follow(cmd: string, onData: (d: Buffer) => void, signal?: AbortSignal) {
+    return this.execStream(cmd, Buffer.alloc(0), onData, signal);
+  }
+
   /** Run a command with `input` on stdin, handing stdout to `onData` as it arrives. */
   private async execStream(cmd: string, input: Buffer, onData: (d: Buffer) => void, signal?: AbortSignal): Promise<{ code: number; stderr: string } | undefined> {
     if (this.canExec === false) return undefined;

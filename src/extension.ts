@@ -6,7 +6,7 @@ import * as jsonc from 'jsonc-parser';
 import ignore from 'ignore';
 import { isProtected } from './core/config';
 import { SftpConfig, parseSftpJson, configForFile, relPath, isIgnored, remotePathFor, windowsNameProblem, neverUpload } from './core/config';
-import { RemoteClient, Credentials, hashLocalTree } from './core/remote';
+import { RemoteClient, shQuote, Credentials, hashLocalTree } from './core/remote';
 import { Updater } from './updater';
 import { SyncProgress } from './progressPanel';
 import { formatSize } from './view';
@@ -120,6 +120,15 @@ class Guard implements vscode.Disposable, ViewModel {
   private nameCache?: string;
   private unseen: ChangeEntry[] = [];   // teammate uploads not looked at yet
   private teamStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 49);
+  private liveStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 48);
+  private liveWatcher?: vscode.FileSystemWatcher;
+  private liveTimers = new Map<string, NodeJS.Timeout>();
+  private liveQueue = new Map<string, vscode.Uri>();
+  private liveRunning = 0;
+  private liveTails = new Map<string, AbortController>();
+  private liveKickTimer?: NodeJS.Timeout;
+  private liveWarned = new Set<string>();
+  private teamAgain = false;
   private changed = new vscode.EventEmitter<void>();
   readonly onDidChange = this.changed.event;
   private scan?: ScanResult;
@@ -162,6 +171,7 @@ class Guard implements vscode.Disposable, ViewModel {
         if (!e.affectsConfiguration('sftpGuard')) return;
         if (['profile', 'ignore', 'neverUpload', 'respectGitignore'].some((k) => e.affectsConfiguration('sftpGuard.' + k))) this.reload();
         if (e.affectsConfiguration('sftpGuard.yourName')) { this.nameCache = undefined; this.teamProvider.refresh(); }
+        if (e.affectsConfiguration('sftpGuard.liveSync') || e.affectsConfiguration('sftpGuard.enabled')) this.applyLiveSync();
         this.restartPolling();
       }),
       vscode.workspace.onDidCloseTextDocument(() => this.fire()),
@@ -175,6 +185,7 @@ class Guard implements vscode.Disposable, ViewModel {
     );
     this.fire();
     this.restartPolling();
+    this.applyLiveSync();
     if (this.settings.enabled && this.settings.scanOnStartup && this.allConfigs().length) setTimeout(() => this.checkAll(false, false, true), 3000); // first check: show its progress
     setTimeout(() => this.pruneBackups(), 15000);
     setTimeout(() => this.refreshTeam(true), 4000);
@@ -191,6 +202,7 @@ class Guard implements vscode.Disposable, ViewModel {
       enabled: c.get<boolean>('enabled', true),
       uploadOnSave: c.get<boolean>('uploadOnSave', true),
       pollInterval: c.get<number>('pollInterval', 20),
+      liveSync: c.get<boolean>('liveSync', false),
       ignoreLineEndings: c.get<boolean>('ignoreLineEndings', false),
       scanPrune: c.get<string[]>('scanPrune', ['.git', 'node_modules']),
       scanOnStartup: c.get<boolean>('scanOnStartup', true),
@@ -520,7 +532,11 @@ class Guard implements vscode.Disposable, ViewModel {
     return this.fileQueue.run(key, fn);
   }
 
-  private async guardedUpload(uri: vscode.Uri, t: Target, force = false) {
+  /**
+   * mode: 'save' = you saved (may ask), 'bulk' = Upload all, 'auto' = Live sync (never asks:
+   * anything doubtful is left for you and shown in the panel).
+   */
+  private async guardedUpload(uri: vscode.Uri, t: Target, force = false, mode: 'save' | 'bulk' | 'auto' = 'save') {
     const key = uri.fsPath;
     const ile = this.settings.ignoreLineEndings;
     const data = fs.readFileSync(key);
@@ -528,6 +544,25 @@ class Guard implements vscode.Disposable, ViewModel {
     this.setInfo(key, { state: 'checking', checkedAt: 0 });
     const remote = await this.rc(t).hashFile(t.remotePath, ile);
     const base = this.getBase(t);
+
+    // An empty file over a server copy with content is almost always a tool bug (an editor or
+    // sync extension that saved before the content arrived), not an edit.
+    if (!data.length && remote !== null && remote !== sha256(Buffer.alloc(0), ile)) {
+      if (mode !== 'save') {
+        this.info.delete(key);
+        await this.check(uri, true);
+        throw new Error('the file is empty here but has content on the server, so it was not uploaded');
+      }
+      const UP = 'Upload empty file';
+      const pick = await vscode.window.showWarningMessage(`${path.basename(key)} is empty. Upload it over the server copy, which has content?`, { modal: true, detail: 'An empty file is often a mistake by another tool. Your empty file stays on this PC either way.' }, UP);
+      if (pick !== UP) { this.info.delete(key); await this.check(uri, true); return; }
+    }
+
+    if (!force && !this.bypass.has(key) && !uploadIsSafe(local, remote, base) && mode === 'auto') {
+      this.info.delete(key);
+      await this.check(uri, true);
+      throw new Error('it also changed on the server, so it was not uploaded. Compare it in the SFTP Guard panel');
+    }
 
     if (!force && !this.bypass.has(key) && !uploadIsSafe(local, remote, base)) {
       const OVERWRITE = 'Overwrite server', DIFF = 'Compare with server';
@@ -705,7 +740,8 @@ class Guard implements vscode.Disposable, ViewModel {
    * so they get marked in the Explorer and locked if open.
    */
   private async refreshTeam(notify: boolean, quick = false) {
-    if (!this.settings.changelogEnabled || this.teamBusy) return;
+    if (!this.settings.changelogEnabled) return;
+    if (this.teamBusy) { this.teamAgain = true; return; }
     this.teamBusy = true;
     try {
       for (const cfg of this.allConfigs()) {
@@ -721,7 +757,9 @@ class Guard implements vscode.Disposable, ViewModel {
           const seen = this.ctx.workspaceState.get<number>(seenKey, 0);
           const me = this.yourName(), host = os.hostname();
           const fresh = entries.filter((e) => e.time > seen && !(e.who === me && e.machine === host));
-          if (entries.length) await this.ctx.workspaceState.update(seenKey, Math.max(seen, ...entries.map((e) => e.time)));
+          // first read: mark what's there as seen (1 = "read, was empty", so the very first entry still counts)
+          const newest = entries.length ? Math.max(seen, ...entries.map((e) => e.time)) : Math.max(seen, 1);
+          if (newest !== seen) await this.ctx.workspaceState.update(seenKey, newest);
           if (!seen || !fresh.length) continue; // first run: don't announce history
 
           const files = [...new Set(fresh.map((e) => e.rel))];
@@ -729,6 +767,15 @@ class Guard implements vscode.Disposable, ViewModel {
           // re-check now: marks them ↓ in the Explorer and locks them if they're open
           for (const u of uris) { this.info.delete(u.fsPath); this.prompted.delete(u.fsPath); }
           await Promise.all(uris.map((u) => this.check(u, true)));
+          const people0 = [...new Set(fresh.map((e) => e.who))].join(', ');
+          if (this.settings.liveSync) {
+            const got = await this.liveDownload(uris);
+            if (got.length) {
+              this.log(`Live sync: ${people0} changed ${got.length} file(s), downloaded: ${got.map((u) => path.basename(u.fsPath)).join(', ')}`);
+              vscode.window.setStatusBarMessage(`$(cloud-download) ${people0} changed ${got.length === 1 ? path.basename(got[0].fsPath) : `${got.length} files`}: downloaded`, 5000);
+            }
+            if (got.length === uris.length) continue; // all applied: nothing to ask
+          }
 
           if (!notify || !this.settings.notifyTeam) continue;
           const people = [...new Set(fresh.map((e) => e.who))].join(', ');
@@ -754,7 +801,149 @@ class Guard implements vscode.Disposable, ViewModel {
     } finally {
       this.teamBusy = false;
       this.teamProvider.refresh();
+      if (this.teamAgain) { this.teamAgain = false; void this.refreshTeam(notify, true); }
     }
+  }
+
+  // ---------------------------------------------------------------- live sync
+
+  /** Start or stop Live sync to match the setting. */
+  private applyLiveSync() {
+    const on = this.settings.enabled && this.settings.liveSync && this.allConfigs().length > 0;
+    if (!on) {
+      this.liveWatcher?.dispose(); this.liveWatcher = undefined;
+      for (const ac of this.liveTails.values()) ac.abort();
+      this.liveTails.clear();
+      for (const tm of this.liveTimers.values()) clearTimeout(tm);
+      this.liveTimers.clear(); this.liveQueue.clear();
+      this.liveStatus.hide();
+      return;
+    }
+    if (!this.liveWatcher) {
+      // every change on disk, also from other programs (Android Studio, git, a build)
+      const w = vscode.workspace.createFileSystemWatcher('**/*');
+      w.onDidChange((u) => this.onLocalChange(u));
+      w.onDidCreate((u) => this.onLocalChange(u));
+      this.liveWatcher = w;
+    }
+    for (const cfg of this.allConfigs()) if (!this.liveTails.has(cfg.key)) this.followChangelog(cfg);
+    for (const [k, ac] of this.liveTails) if (!this.allConfigs().some((c) => c.key === k)) { ac.abort(); this.liveTails.delete(k); }
+    this.liveStatus.text = '$(radio-tower) Live sync';
+    this.liveStatus.tooltip = 'SFTP Guard Live sync is on: your changes upload by themselves, your teammate\'s download by themselves. Files changed on both sides are left for you. Click to turn it off.';
+    this.liveStatus.command = 'sftpGuard.toggleLiveSync';
+    this.liveStatus.show();
+  }
+
+  /** A file changed on disk: upload it once it has been quiet for a moment. */
+  private onLocalChange(uri: vscode.Uri) {
+    if (uri.scheme !== 'file') return;
+    const key = uri.fsPath;
+    const t = this.target(uri);
+    if (!t) return; // outside the project, or ignored (.vscode, .git, .gitignore, Ignore list)
+    const prune = new Set(this.settings.scanPrune);
+    if (t.rel.split('/').some((p) => prune.has(p))) return; // node_modules, vendor, …
+    clearTimeout(this.liveTimers.get(key));
+    this.liveTimers.set(key, setTimeout(() => {
+      this.liveTimers.delete(key);
+      this.liveQueue.set(key, uri);
+      this.liveDrain();
+    }, 1500));
+  }
+
+  private liveDrain() {
+    while (this.liveRunning < Math.max(1, this.settings.parallelConnections) && this.liveQueue.size) {
+      const [key, uri] = this.liveQueue.entries().next().value as [string, vscode.Uri];
+      this.liveQueue.delete(key);
+      this.liveRunning++;
+      this.liveUpload(uri).finally(() => { this.liveRunning--; this.liveDrain(); });
+    }
+  }
+
+  private async liveUpload(uri: vscode.Uri) {
+    const key = uri.fsPath;
+    const t = this.target(uri);
+    if (!t || !this.settings.liveSync) return;
+    try { if (!fs.statSync(key).isFile()) return; } catch { return; } // deleted again: nothing to do
+    // still being edited in VS Code: its save uploads it
+    if (vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.fsPath === key)) return;
+    try {
+      await this.fileLock(key, async () => {
+        // nothing new since the last sync (also: a file we just downloaded ourselves)
+        if (this.localHash(key) === this.getBase(t)) return;
+        await this.guardedUpload(uri, t, false, 'auto');
+      });
+      this.liveWarned.delete(key);
+    } catch (e: any) {
+      this.log(`Live sync: ${t.rel} not uploaded: ${e.message}`);
+      if (!this.liveWarned.has(key)) {
+        this.liveWarned.add(key);
+        vscode.window.showWarningMessage(`SFTP Guard Live sync: ${t.rel} was not uploaded: ${e.message}.`, 'Compare').then((p) => p && this.compare(uri));
+      }
+    }
+  }
+
+  /**
+   * Teammate changed these files: download the ones you didn't change (and new ones). Files you
+   * changed too, or have unsaved edits in, are left for you. Returns the files downloaded.
+   */
+  private async liveDownload(uris: vscode.Uri[]): Promise<vscode.Uri[]> {
+    const got: vscode.Uri[] = [];
+    for (const uri of uris) {
+      const t = this.target(uri);
+      const st = this.info.get(uri.fsPath)?.state;
+      if (!t || (st !== 'serverNewer' && st !== 'onlyOnServer')) continue;
+      if (vscode.workspace.textDocuments.some((d) => d.isDirty && d.uri.fsPath === uri.fsPath)) continue;
+      try {
+        const ok = await this.fileLock(uri.fsPath, async () => {
+          const data = await this.client(t.cfg).readFile(t.remotePath);
+          if (data === null) return false;
+          await this.writeLocal(uri, t, data);
+          return true;
+        });
+        if (ok) got.push(uri);
+      } catch (e: any) {
+        this.log(`Live sync: download of ${t.rel} failed: ${e.message}`);
+      }
+    }
+    return got;
+  }
+
+  /**
+   * Keep a line open to the server that reports each new line of the team changelog the moment
+   * it is written (tail -F), so a teammate's upload shows up in about a second instead of at the
+   * next 20-second check. Reconnects by itself.
+   */
+  private followChangelog(cfg: SftpConfig) {
+    const ac = new AbortController();
+    this.liveTails.set(cfg.key, ac);
+    const file = this.changelogPath(cfg);
+    const cmd = `f=${shQuote(file)}; mkdir -p "$(dirname "$f")" && touch "$f" && exec tail -n 0 -F "$f" 2>/dev/null`;
+    const sleep = (ms: number) => new Promise<void>((res) => { const tm = setTimeout(res, ms); ac.signal.addEventListener('abort', () => { clearTimeout(tm); res(); }, { once: true }); });
+    void (async () => {
+      let delay = 2000;
+      while (!ac.signal.aborted) {
+        const started = Date.now();
+        const c = new RemoteClient(cfg, () => this.askCreds(cfg), (m) => this.log(m));
+        try {
+          this.log(`Live sync: listening for teammate changes on ${cfg.host}`);
+          const r = await c.follow(cmd, () => this.liveKick(), ac.signal);
+          if (r === undefined) { this.log('Live sync: this server account has no shell; teammate changes are checked every 20 seconds instead.'); break; }
+        } catch (e: any) {
+          if (ac.signal.aborted) break;
+          this.log(`Live sync: connection to ${cfg.host} lost (${e.message}); reconnecting.`);
+        } finally {
+          c.close();
+        }
+        delay = Date.now() - started > 60000 ? 2000 : Math.min(delay * 2, 60000);
+        await sleep(delay);
+      }
+    })();
+  }
+
+  /** New changelog lines arrived: read them (once, even if several lines came at once). */
+  private liveKick() {
+    if (this.liveKickTimer) return;
+    this.liveKickTimer = setTimeout(() => { this.liveKickTimer = undefined; void this.refreshTeam(true, true); }, 300);
   }
 
   private updateTeamAlert() {
@@ -973,6 +1162,13 @@ class Guard implements vscode.Disposable, ViewModel {
     });
     reg('sftpGuard.deepCheck', () => vscode.commands.executeCommand('sftpGuard.status.focus').then(() => this.checkAll(true, true)));
     reg('sftpGuard.manageIgnored', safe(() => this.manageIgnored()));
+    reg('sftpGuard.toggleLiveSync', safe(async () => {
+      const on = !this.settings.liveSync;
+      await vscode.workspace.getConfiguration('sftpGuard').update('liveSync', on, vscode.ConfigurationTarget.Workspace);
+      vscode.window.showInformationMessage(on
+        ? 'SFTP Guard Live sync is on for this project: your changes upload by themselves, your teammate\'s download by themselves. Files changed on both sides are left for you to compare.'
+        : 'SFTP Guard Live sync is off. Saving still uploads after the usual check.');
+    }));
     reg('sftpGuard.stop', () => {
       if (SyncProgress.stopCurrent()) return;
       if (this.bulkStop || this.scanStop) { this.bulkStop?.abort(); this.scanStop?.abort(); return; }
@@ -1287,7 +1483,7 @@ class Guard implements vscode.Disposable, ViewModel {
     let bytes = 0;
     for (const r of rows) { try { bytes += fs.statSync(r.uri.fsPath).size; } catch { /* gone */ } }
     return this.runBulk('upload', rows, bytes, async (r, via) => {
-      await this.guardedUpload(r.uri, { ...r.t, via }, force);
+      await this.guardedUpload(r.uri, { ...r.t, via }, force, 'bulk');
       try { return fs.statSync(r.uri.fsPath).size; } catch { return 0; }
     });
   }
@@ -1701,6 +1897,9 @@ class Guard implements vscode.Disposable, ViewModel {
 
   dispose() {
     if (this.fireTimer) clearTimeout(this.fireTimer);
+    for (const ac of this.liveTails.values()) ac.abort();
+    this.liveWatcher?.dispose();
+    this.liveStatus.dispose();
     if (this.timer) clearInterval(this.timer);
     if (this.scanTimer) clearInterval(this.scanTimer);
     for (const c of this.clients.values()) c.close();

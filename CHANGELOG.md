@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0
+
+- **Live sync**, for two people working on the same project at the same time. Turn it on per project with **SFTP Guard: Turn Live Sync On/Off** (or click **Live sync** in the status bar to turn it off). Every file that changes on your PC uploads by itself after the usual check, also when another program changed it (Android Studio, git, a code generator). Your teammate's changes download to you by themselves. In a test, an edit reached the other PC in under 3 seconds.
+- Teammate changes arrive through a live connection to the server that reports each upload the moment it happens, instead of the 20-second check. It reconnects by itself.
+- Live sync never asks and never overwrites: a file changed on both sides, or with unsaved edits, is left for you and shown in the panel with **Compare**. Deleted files are not synced. Ignored folders and `sftpGuard.scanPrune` folders (`node_modules`, `.git`, …) are skipped.
+- **Empty files are not uploaded over a server copy that has content.** That is usually a tool's bug, not an edit. Live sync and Upload all refuse it. Saving an empty file yourself asks first.
+- Fixed: the very first teammate upload in a new project was not announced.
+
 ## 0.6.0
 
 - **Download all is many times faster with many small files.** Small files (up to 10 MB each) now come down in batches: the server packs up to 500 of them into one compressed stream, and each file is saved as soon as it arrives. Before, every file waited for the server several times. In a test with 60 ms between this PC and the server, 600 small files took 0.9 s instead of 40 s, and 10,000 files took about 9 s. Batches spread over all connections. Big files still go one by one.

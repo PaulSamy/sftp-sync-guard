@@ -77,6 +77,17 @@ Use it for folders like `logs/` and `gallery/`, and for files like `config.php` 
 - **Upload deliberately:** to push an ignored file anyway, use **SFTP Guard: Upload Once**. It warns you, backs up the server's copy, and the file stays ignored afterwards.
 - **SFTP extension:** these rules apply to SFTP Guard. If you use the SFTP extension's own upload commands (Upload Folder, Sync), add the same paths to the `ignore` list in `sftp.json` too.
 
+## Live sync
+
+For two people working on the same project at the same time, e.g. an Android app. Turn it on per project with **SFTP Guard: Turn Live Sync On/Off**.
+
+- Files that change on your PC upload by themselves, also when another program changed them (Android Studio, git, a build). Each still gets the usual check first.
+- Your teammate's uploads download to you by themselves, about a second after they happen, through a live connection to the server.
+- A file changed on both sides, or with unsaved edits, is never overwritten: it is left for you in the panel with **Compare**.
+- An empty file is never uploaded over a server copy with content.
+- Skipped: ignored files, `.gitignore`d files (so `build/` and `.gradle/` in a normal Android project), and the folder names in `sftpGuard.scanPrune`. Deletes are not synced.
+- Both of you need SSH access to the same server, and the team changelog on (the default).
+
 ## Team changelog
 
 Every upload made through SFTP Guard adds one line to a shared log on the server: who, which file, when, and how many lines were added or removed.
@@ -149,6 +160,7 @@ Open them with the ⚙ button at the top of the SFTP Guard panel, or with Ctrl+,
 | `sftpGuard.explorerBadges` | `true` | Show ↓ ! ? ↑ + marks in the Explorer and on tabs |
 | `sftpGuard.scanPrune` | `[".git","node_modules"]` | Folder names skipped by *Check All Files*, at any depth (e.g. add `vendor`) |
 | `sftpGuard.parallelConnections` | `4` | Connections used at once by Download all and Upload all (1–8) |
+| `sftpGuard.liveSync` | `false` | Live sync for this project (see above) |
 | `sftpGuard.batchDownloads` | `true` | Download all sends small files in compressed batches (one stream for up to 500 files). Turn off to download files one by one. |
 | `sftpGuard.yourName` | `""` | Your name in the team changelog. Empty means your Git name, then your Windows user. |
 | `sftpGuard.changelog.enabled` | `true` | Record uploads in the shared changelog on the server |
