@@ -88,6 +88,9 @@ class ScanResult {
   }
 }
 
+/** An "editing" signal counts for this long (they're re-sent every 20 s while editing). */
+const EDIT_FRESH = 60000;
+
 class Guard implements vscode.Disposable, ViewModel {
   private out = vscode.window.createOutputChannel('SFTP Guard');
   private status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
@@ -129,6 +132,12 @@ class Guard implements vscode.Disposable, ViewModel {
   private liveKickTimer?: NodeJS.Timeout;
   private liveWarned = new Set<string>();
   private teamAgain = false;
+  /** Who is editing which file right now (from their "editing" signals), by cfg.key|rel. */
+  private editing = new Map<string, { who: string; machine: string; time: number }>();
+  private editSent = new Map<string, number>();
+  private editWarned = new Map<string, number>();
+  private editStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 47);
+  private editSweep?: NodeJS.Timeout;
   private changed = new vscode.EventEmitter<void>();
   readonly onDidChange = this.changed.event;
   private scan?: ScanResult;
@@ -147,7 +156,7 @@ class Guard implements vscode.Disposable, ViewModel {
     if (!cfg) return false;
     const rel = relPath(cfg, p);
     return isProtected(cfg, rel) || isProtected(cfg, rel + '/');
-  });
+  }, (p) => this.editorOf(p)?.who);
 
   constructor(private ctx: vscode.ExtensionContext) {
     this.status.command = 'sftpGuard.showActions';
@@ -180,7 +189,12 @@ class Guard implements vscode.Disposable, ViewModel {
       vscode.window.registerFileDecorationProvider(this.deco),
       this.teamView, this.backupView,
       this.teamView.onDidChangeVisibility((e) => { if (e.visible) { this.refreshTeam(false); this.clearTeamAlert(); } }),
-      this.teamStatus,
+      this.teamStatus, this.editStatus,
+      vscode.workspace.onDidChangeTextDocument((e) => {
+        if (!e.contentChanges.length || !e.document.isDirty || !this.settings.liveSync) return;
+        const t = this.target(e.document.uri);
+        if (t) this.sendEditing(t);
+      }),
       vscode.workspace.onDidChangeConfiguration((e) => e.affectsConfiguration('sftpGuard.explorerBadges') && this.deco.refresh()),
     );
     this.fire();
@@ -203,6 +217,7 @@ class Guard implements vscode.Disposable, ViewModel {
       uploadOnSave: c.get<boolean>('uploadOnSave', true),
       pollInterval: c.get<number>('pollInterval', 20),
       liveSync: c.get<boolean>('liveSync', false),
+      liveSyncDelay: c.get<number>('liveSyncDelay', 1500),
       ignoreLineEndings: c.get<boolean>('ignoreLineEndings', false),
       scanPrune: c.get<string[]>('scanPrune', ['.git', 'node_modules']),
       scanOnStartup: c.get<boolean>('scanOnStartup', true),
@@ -817,6 +832,8 @@ class Guard implements vscode.Disposable, ViewModel {
       for (const tm of this.liveTimers.values()) clearTimeout(tm);
       this.liveTimers.clear(); this.liveQueue.clear();
       this.liveStatus.hide();
+      if (this.editSweep) { clearInterval(this.editSweep); this.editSweep = undefined; }
+      if (this.editing.size) { this.editing.clear(); this.showEditing(); }
       return;
     }
     if (!this.liveWatcher) {
@@ -832,6 +849,7 @@ class Guard implements vscode.Disposable, ViewModel {
     this.liveStatus.tooltip = 'SFTP Guard Live sync is on: your changes upload by themselves, your teammate\'s download by themselves. Files changed on both sides are left for you. Click to turn it off.';
     this.liveStatus.command = 'sftpGuard.toggleLiveSync';
     this.liveStatus.show();
+    if (!this.editSweep) this.editSweep = setInterval(() => this.showEditing(), 10000);
   }
 
   /** A file changed on disk: upload it once it has been quiet for a moment. */
@@ -842,12 +860,19 @@ class Guard implements vscode.Disposable, ViewModel {
     if (!t) return; // outside the project, or ignored (.vscode, .git, .gitignore, Ignore list)
     const prune = new Set(this.settings.scanPrune);
     if (t.rel.split('/').some((p) => prune.has(p))) return; // node_modules, vendor, …
+    // tell your teammate, unless it's a folder or the copy Live sync itself just downloaded
+    if (Date.now() - (this.editSent.get(`${t.cfg.key}|${t.rel}`) ?? 0) >= 20000) {
+      setTimeout(() => {
+        try { if (!fs.statSync(key).isFile()) return; } catch { return; }
+        if (this.localHash(key) !== this.getBase(t)) this.sendEditing(t);
+      }, 200);
+    }
     clearTimeout(this.liveTimers.get(key));
     this.liveTimers.set(key, setTimeout(() => {
       this.liveTimers.delete(key);
       this.liveQueue.set(key, uri);
       this.liveDrain();
-    }, 1500));
+    }, Math.max(100, this.settings.liveSyncDelay)));
   }
 
   private liveDrain() {
@@ -917,7 +942,8 @@ class Guard implements vscode.Disposable, ViewModel {
     const ac = new AbortController();
     this.liveTails.set(cfg.key, ac);
     const file = this.changelogPath(cfg);
-    const cmd = `f=${shQuote(file)}; mkdir -p "$(dirname "$f")" && touch "$f" && exec tail -n 0 -F "$f" 2>/dev/null`;
+    const pres = this.presencePath(cfg);
+    const cmd = `f=${shQuote(file)}; p=${shQuote(pres)}; mkdir -p "$(dirname "$f")" "$(dirname "$p")" && touch "$f" "$p" && exec tail -n 0 -F "$f" "$p" 2>/dev/null`;
     const sleep = (ms: number) => new Promise<void>((res) => { const tm = setTimeout(res, ms); ac.signal.addEventListener('abort', () => { clearTimeout(tm); res(); }, { once: true }); });
     void (async () => {
       let delay = 2000;
@@ -926,7 +952,20 @@ class Guard implements vscode.Disposable, ViewModel {
         const c = new RemoteClient(cfg, () => this.askCreds(cfg), (m) => this.log(m));
         try {
           this.log(`Live sync: listening for teammate changes on ${cfg.host}`);
-          const r = await c.follow(cmd, () => this.liveKick(), ac.signal);
+          let part = '';
+          const r = await c.follow(cmd, (d) => {
+            const lines = (part + d.toString('utf8')).split('\n');
+            part = lines.pop() ?? '';
+            let kick = false;
+            for (const line of lines) {
+              if (!line.trim() || line.startsWith('==> ')) continue; // tail's file headers
+              let e: any;
+              try { e = JSON.parse(line); } catch { kick = true; continue; }
+              if (e && e.action === 'editing' && typeof e.rel === 'string') this.onEditing(cfg, e);
+              else kick = true;
+            }
+            if (kick) this.liveKick();
+          }, ac.signal);
           if (r === undefined) { this.log('Live sync: this server account has no shell; teammate changes are checked every 20 seconds instead.'); break; }
         } catch (e: any) {
           if (ac.signal.aborted) break;
@@ -938,6 +977,73 @@ class Guard implements vscode.Disposable, ViewModel {
         await sleep(delay);
       }
     })();
+  }
+
+  // ---------------------------------------------------------------- who is editing
+
+  /** Small file next to the changelog where everyone says which file they're editing. */
+  private presencePath(cfg: SftpConfig): string {
+    return this.changelogPath(cfg).replace(/\.jsonl$/, '') + '-editing.jsonl';
+  }
+
+  private editorOf(fsPath: string) {
+    const cfg = configForFile(this.allConfigs(), fsPath);
+    if (!cfg) return undefined;
+    const e = this.editing.get(`${cfg.key}|${relPath(cfg, fsPath)}`);
+    return e && Date.now() - e.time < EDIT_FRESH ? e : undefined;
+  }
+
+  /** You (or Claude, Android Studio, …) started changing a file: tell your teammate, at most every 20 s per file. */
+  private sendEditing(t: Target) {
+    if (!this.settings.liveSync) return;
+    const key = `${t.cfg.key}|${t.rel}`;
+    const now = Date.now();
+    this.warnIfEditing(t);
+    if (now - (this.editSent.get(key) ?? 0) < 20000) return;
+    this.editSent.set(key, now);
+    const line = JSON.stringify({ action: 'editing', time: now, who: this.yourName(), machine: os.hostname(), rel: t.rel });
+    this.client(t.cfg).appendFile(this.presencePath(t.cfg), line + '\n')
+      .catch((e: any) => this.log(`Live sync: could not send "editing" for ${t.rel}: ${e.message}`));
+  }
+
+  /** Your teammate says they're editing a file. */
+  private onEditing(cfg: SftpConfig, e: { who: string; machine: string; time: number; rel: string }) {
+    if (e.who === this.yourName() && e.machine === os.hostname()) return;
+    this.editing.set(`${cfg.key}|${e.rel}`, { who: String(e.who), machine: String(e.machine), time: Date.now() });
+    this.showEditing();
+    // you're changing it too: warn now
+    const mine = Date.now() - (this.editSent.get(`${cfg.key}|${e.rel}`) ?? 0) < EDIT_FRESH;
+    if (mine) { const t = this.target(vscode.Uri.file(path.join(cfg.contextAbs, ...e.rel.split('/')))); if (t) this.warnIfEditing(t); }
+  }
+
+  /** Once per file every 5 minutes: "they're editing this too". */
+  private warnIfEditing(t: Target) {
+    const uri = vscode.Uri.file(path.join(t.cfg.contextAbs, ...t.rel.split("/")));
+    const who = this.editorOf(uri.fsPath)?.who;
+    if (!who) return;
+    const key = `${t.cfg.key}|${t.rel}`;
+    if (Date.now() - (this.editWarned.get(key) ?? 0) < 5 * 60000) return;
+    this.editWarned.set(key, Date.now());
+    this.log(`Live sync: ${who} is editing ${t.rel} too.`);
+    vscode.window.showWarningMessage(`${who} is editing ${t.rel} right now too. Your changes may clash: agree who edits it.`, 'Compare')
+      .then((p) => p && this.compare(uri));
+  }
+
+  /** Status bar and Explorer marks for files your teammate is editing; drops old ones. */
+  private showEditing() {
+    const now = Date.now();
+    for (const [k, e] of this.editing) if (now - e.time >= EDIT_FRESH) this.editing.delete(k);
+    const list = [...this.editing.entries()].sort((a, b) => b[1].time - a[1].time);
+    if (!list.length) this.editStatus.hide();
+    else {
+      const [k0, e0] = list[0];
+      const name = (k: string) => path.posix.basename(k.slice(k.indexOf('|') + 1));
+      this.editStatus.text = `$(edit) ${e0.who} editing ${name(k0)}${list.length > 1 ? ` +${list.length - 1}` : ''}`;
+      this.editStatus.tooltip = 'SFTP Guard: your teammate is editing:\n' +
+        list.slice(0, 15).map(([k, e]) => `• ${e.who}: ${k.slice(k.indexOf('|') + 1)}`).join('\n');
+      this.editStatus.show();
+    }
+    this.deco.refresh();
   }
 
   /** New changelog lines arrived: read them (once, even if several lines came at once). */
@@ -1900,6 +2006,7 @@ class Guard implements vscode.Disposable, ViewModel {
     for (const ac of this.liveTails.values()) ac.abort();
     this.liveWatcher?.dispose();
     this.liveStatus.dispose();
+    if (this.editSweep) clearInterval(this.editSweep);
     if (this.timer) clearInterval(this.timer);
     if (this.scanTimer) clearInterval(this.scanTimer);
     for (const c of this.clients.values()) c.close();

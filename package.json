@@ -331,6 +331,13 @@
           "scope": "resource",
           "markdownDescription": "**Live sync** for working on the same project at the same time. Every file that changes on this PC, also from other programs like Android Studio or git, uploads by itself after the usual check. Your teammate's uploads download by themselves about a second later, through a live connection to the server. Files changed on both sides, or with unsaved edits, are left for you to compare. An empty file is never uploaded over a server copy that has content. Ignored folders and the folder names in `sftpGuard.scanPrune` (`node_modules`, `.git`, …) are skipped. Deletes are not synced. Turn on per project: **SFTP Guard: Turn Live Sync On/Off**."
         },
+        "sftpGuard.liveSyncDelay": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 100,
+          "scope": "resource",
+          "markdownDescription": "Live sync: how long a changed file must stay unchanged (milliseconds) before it uploads. Lower is faster; `300` suits AI agents that write whole files at once. Raise it if half-written files get uploaded."
+        },
         "sftpGuard.batchDownloads": {
           "type": "boolean",
           "default": true,

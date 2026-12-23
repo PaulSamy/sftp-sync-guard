@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0
+
+- **See who is editing what.** With Live sync on, a file your teammate is changing shows `✎` in the Explorer, and the status bar says e.g. "Friend editing Main.java". It also works when the change comes from another program, like Claude or Android Studio. If you both change the same file, both of you get a warning with **Compare**, before anything clashes. The marks go away about a minute after the edits stop.
+- **Faster Live sync, adjustable.** New setting `sftpGuard.liveSyncDelay`: how long a changed file must stay unchanged before it uploads (default 1500 ms). At 300 ms, a new file reached the other PC in about 1.2 s in a test (it was about 3 s).
+
 ## 0.7.0
 
 - **Live sync**, for two people working on the same project at the same time. Turn it on per project with **SFTP Guard: Turn Live Sync On/Off** (or click **Live sync** in the status bar to turn it off). Every file that changes on your PC uploads by itself after the usual check, also when another program changed it (Android Studio, git, a code generator). Your teammate's changes download to you by themselves. In a test, an edit reached the other PC in under 3 seconds.

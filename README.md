@@ -85,6 +85,8 @@ For two people working on the same project at the same time, e.g. an Android app
 - Your teammate's uploads download to you by themselves, about a second after they happen, through a live connection to the server.
 - A file changed on both sides, or with unsaved edits, is never overwritten: it is left for you in the panel with **Compare**.
 - An empty file is never uploaded over a server copy with content.
+- **Who is editing what.** When you (or Claude, Android Studio, …) start changing a file, your teammate sees `✎` on it in the Explorer and "*name* editing *file*" in the status bar, for about a minute. If you both change the same file, both of you get a warning. These signals go through a small file next to the changelog on the server.
+- Uploads wait until a file has been unchanged for `sftpGuard.liveSyncDelay` ms (default 1500). `300` suits AI agents that write whole files at once: an edit then reaches the other PC in about 1.2 s.
 - Skipped: ignored files, `.gitignore`d files (so `build/` and `.gradle/` in a normal Android project), and the folder names in `sftpGuard.scanPrune`. Deletes are not synced.
 - Both of you need SSH access to the same server, and the team changelog on (the default).
 
@@ -161,6 +163,7 @@ Open them with the ⚙ button at the top of the SFTP Guard panel, or with Ctrl+,
 | `sftpGuard.scanPrune` | `[".git","node_modules"]` | Folder names skipped by *Check All Files*, at any depth (e.g. add `vendor`) |
 | `sftpGuard.parallelConnections` | `4` | Connections used at once by Download all and Upload all (1–8) |
 | `sftpGuard.liveSync` | `false` | Live sync for this project (see above) |
+| `sftpGuard.liveSyncDelay` | `1500` | Live sync: ms a changed file must stay unchanged before it uploads (min 100) |
 | `sftpGuard.batchDownloads` | `true` | Download all sends small files in compressed batches (one stream for up to 500 files). Turn off to download files one by one. |
 | `sftpGuard.yourName` | `""` | Your name in the team changelog. Empty means your Git name, then your Windows user. |
 | `sftpGuard.changelog.enabled` | `true` | Record uploads in the shared changelog on the server |

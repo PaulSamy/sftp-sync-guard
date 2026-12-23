@@ -216,7 +216,8 @@ export class GuardDecorations implements vscode.FileDecorationProvider {
   private emitter = new vscode.EventEmitter<vscode.Uri | vscode.Uri[] | undefined>();
   readonly onDidChangeFileDecorations = this.emitter.event;
 
-  constructor(private stateOf: (fsPath: string) => SyncState | undefined, private isProtected: (fsPath: string) => boolean = () => false) {}
+  constructor(private stateOf: (fsPath: string) => SyncState | undefined, private isProtected: (fsPath: string) => boolean = () => false,
+    private editorOf: (fsPath: string) => string | undefined = () => undefined) {}
 
   refresh() { this.emitter.fire(undefined); }
 
@@ -226,6 +227,8 @@ export class GuardDecorations implements vscode.FileDecorationProvider {
     if (this.isProtected(uri.fsPath)) {
       return new vscode.FileDecoration('⊘', 'SFTP Guard: ignored (not checked, not uploaded)', new vscode.ThemeColor('disabledForeground'));
     }
+    const who = this.editorOf(uri.fsPath);
+    if (who) return new vscode.FileDecoration('✎', `SFTP Guard: ${who} is editing this right now`, new vscode.ThemeColor('editorWarning.foreground'));
     const state = this.stateOf(uri.fsPath);
     const d = state && DECO[state];
     if (!d) return;
