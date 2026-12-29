@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0
+
+- **Live sync now follows the server itself.** A live connection watches the server folder, and any file that changes there comes down to your PC within about 2 seconds: an edit by your teammate, by Claude or git running on the server, or by any other tool. Before, only uploads made through SFTP Guard came down.
+- Your teammate's uploads are now shown for your information only (Team Changes and the log), with no popups. Files arrive as "Updated from server", so there is one source of truth: what is live on the server.
+- Files you changed too, or have unsaved edits in, are still never overwritten.
+
 ## 0.8.0
 
 - **See who is editing what.** With Live sync on, a file your teammate is changing shows `✎` in the Explorer, and the status bar says e.g. "Friend editing Main.java". It also works when the change comes from another program, like Claude or Android Studio. If you both change the same file, both of you get a warning with **Compare**, before anything clashes. The marks go away about a minute after the edits stop.

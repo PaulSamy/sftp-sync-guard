@@ -82,13 +82,14 @@ Use it for folders like `logs/` and `gallery/`, and for files like `config.php` 
 For two people working on the same project at the same time, e.g. an Android app. Turn it on per project with **SFTP Guard: Turn Live Sync On/Off**.
 
 - Files that change on your PC upload by themselves, also when another program changed them (Android Studio, git, a build). Each still gets the usual check first.
-- Your teammate's uploads download to you by themselves, about a second after they happen, through a live connection to the server.
+- **Your PC follows what's live on the server.** A live connection watches the server folder, and every file that changes there comes down within about 2 seconds, whoever changed it: your teammate, Claude or git running on the server, or any other tool.
+- Your teammate's uploads are shown for your information (Team Changes, the log), without popups. The files themselves arrive the same way as any other server change.
 - A file changed on both sides, or with unsaved edits, is never overwritten: it is left for you in the panel with **Compare**.
 - An empty file is never uploaded over a server copy with content.
 - **Who is editing what.** When you (or Claude, Android Studio, …) start changing a file, your teammate sees `✎` on it in the Explorer and "*name* editing *file*" in the status bar, for about a minute. If you both change the same file, both of you get a warning. These signals go through a small file next to the changelog on the server.
 - Uploads wait until a file has been unchanged for `sftpGuard.liveSyncDelay` ms (default 1500). `300` suits AI agents that write whole files at once: an edit then reaches the other PC in about 1.2 s.
 - Skipped: ignored files, `.gitignore`d files (so `build/` and `.gradle/` in a normal Android project), and the folder names in `sftpGuard.scanPrune`. Deletes are not synced.
-- Both of you need SSH access to the same server, and the team changelog on (the default).
+- Both of you need SSH access to the same server, and the team changelog on (the default). Watching the server needs a shell account with GNU `find` (any normal Linux server). Without it, server changes are picked up by the regular checks.
 
 ## Team changelog
 

@@ -784,12 +784,11 @@ class Guard implements vscode.Disposable, ViewModel {
           await Promise.all(uris.map((u) => this.check(u, true)));
           const people0 = [...new Set(fresh.map((e) => e.who))].join(', ');
           if (this.settings.liveSync) {
-            const got = await this.liveDownload(uris);
-            if (got.length) {
-              this.log(`Live sync: ${people0} changed ${got.length} file(s), downloaded: ${got.map((u) => path.basename(u.fsPath)).join(', ')}`);
-              vscode.window.setStatusBarMessage(`$(cloud-download) ${people0} changed ${got.length === 1 ? path.basename(got[0].fsPath) : `${got.length} files`}: downloaded`, 5000);
-            }
-            if (got.length === uris.length) continue; // all applied: nothing to ask
+            // just so you know: the files themselves come down through the server watcher
+            this.log(`Teammate upload: ${people0} -> ${files.join(', ')}`);
+            this.unseen.push(...fresh);
+            this.updateTeamAlert();
+            continue;
           }
 
           if (!notify || !this.settings.notifyTeam) continue;
@@ -843,8 +842,11 @@ class Guard implements vscode.Disposable, ViewModel {
       w.onDidCreate((u) => this.onLocalChange(u));
       this.liveWatcher = w;
     }
-    for (const cfg of this.allConfigs()) if (!this.liveTails.has(cfg.key)) this.followChangelog(cfg);
-    for (const [k, ac] of this.liveTails) if (!this.allConfigs().some((c) => c.key === k)) { ac.abort(); this.liveTails.delete(k); }
+    for (const cfg of this.allConfigs()) {
+      if (!this.liveTails.has(cfg.key)) this.followChangelog(cfg);
+      if (!this.liveTails.has('srv:' + cfg.key)) this.followServer(cfg);
+    }
+    for (const [k, ac] of this.liveTails) if (!this.allConfigs().some((c) => c.key === k.replace(/^srv:/, ''))) { ac.abort(); this.liveTails.delete(k); }
     this.liveStatus.text = '$(radio-tower) Live sync';
     this.liveStatus.tooltip = 'SFTP Guard Live sync is on: your changes upload by themselves, your teammate\'s download by themselves. Files changed on both sides are left for you. Click to turn it off.';
     this.liveStatus.command = 'sftpGuard.toggleLiveSync';
@@ -939,11 +941,72 @@ class Guard implements vscode.Disposable, ViewModel {
    * next 20-second check. Reconnects by itself.
    */
   private followChangelog(cfg: SftpConfig) {
-    const ac = new AbortController();
-    this.liveTails.set(cfg.key, ac);
     const file = this.changelogPath(cfg);
     const pres = this.presencePath(cfg);
     const cmd = `f=${shQuote(file)}; p=${shQuote(pres)}; mkdir -p "$(dirname "$f")" "$(dirname "$p")" && touch "$f" "$p" && exec tail -n 0 -F "$f" "$p" 2>/dev/null`;
+    this.followLoop(cfg.key, cfg, 'teammate activity', cmd, (lines) => {
+      let kick = false;
+      for (const line of lines) {
+        if (!line.trim() || line.startsWith('==> ')) continue; // tail's file headers
+        let e: any;
+        try { e = JSON.parse(line); } catch { kick = true; continue; }
+        if (e && e.action === 'editing' && typeof e.rel === 'string') this.onEditing(cfg, e);
+        else kick = true;
+      }
+      if (kick) this.liveKick();
+    });
+  }
+
+  /**
+   * Watch the server folder itself: every second the server lists files changed since the last
+   * look (by anyone or anything: you, your teammate, Claude or git on the server), and each one
+   * that is newer than yours downloads. This is what keeps your PC equal to what's live.
+   */
+  private followServer(cfg: SftpConfig) {
+    const prune = this.settings.scanPrune.filter((p) => p && !p.includes('/'));
+    const pr = prune.length ? `\\( ${prune.map((p) => `-name ${shQuote(p)}`).join(' -o ')} \\) -prune -o ` : '';
+    const cmd = `cd ${shQuote(cfg.remotePath)} || exit 3; find . -maxdepth 0 -newermt @0 >/dev/null 2>&1 || exit 7; ` +
+      `t=$(date +%s); while sleep 1; do n=$(date +%s); find . ${pr}-type f -newermt "@$t" ! -newermt "@$n" -printf '%P\\n' 2>/dev/null; t=$n; done`;
+    this.followLoop('srv:' + cfg.key, cfg, 'server changes', cmd, (lines) => {
+      for (const l of lines) if (l.trim()) this.srvPending.add(`${cfg.key}\n${l.replace(/\r$/, '')}`);
+      if (this.srvPending.size && !this.srvTimer) this.srvTimer = setTimeout(() => { this.srvTimer = undefined; void this.pullServerChanges(); }, 300);
+    }, (r) => r.code === 7 ? 'this server\'s find is too old to watch for changes; server changes are picked up by the regular checks instead.' : undefined);
+  }
+
+  private srvPending = new Set<string>();
+  private srvTimer?: NodeJS.Timeout;
+  private srvBusy = false;
+
+  private async pullServerChanges() {
+    if (this.srvBusy) { this.srvTimer ??= setTimeout(() => { this.srvTimer = undefined; void this.pullServerChanges(); }, 500); return; }
+    this.srvBusy = true;
+    try {
+      const items = [...this.srvPending]; this.srvPending.clear();
+      const uris: vscode.Uri[] = [];
+      for (const it of items) {
+        const [key, rel] = it.split('\n');
+        const cfg = this.allConfigs().find((c) => c.key === key);
+        if (!cfg || !rel || (process.platform === 'win32' && windowsNameProblem(rel))) continue;
+        const uri = vscode.Uri.file(path.join(cfg.contextAbs, ...rel.split('/')));
+        if (!this.target(uri)) continue; // ignored here
+        this.info.delete(uri.fsPath); this.prompted.delete(uri.fsPath);
+        uris.push(uri);
+      }
+      if (!uris.length) return;
+      await Promise.all(uris.map((u) => this.check(u, true).catch(() => undefined)));
+      const got = await this.liveDownload(uris);
+      if (got.length) {
+        this.log(`Live sync: updated from server: ${got.map((u) => vscode.workspace.asRelativePath(u)).join(', ')}`);
+        vscode.window.setStatusBarMessage(`$(cloud-download) Updated from server: ${got.length === 1 ? path.basename(got[0].fsPath) : `${got.length} files`}`, 5000);
+      }
+    } finally { this.srvBusy = false; }
+  }
+
+  /** Keep a command running on the server and hand its output lines over; reconnects by itself. */
+  private followLoop(id: string, cfg: SftpConfig, what: string, cmd: string, onLines: (lines: string[]) => void,
+    explain: (r: { code: number }) => string | undefined = () => undefined) {
+    const ac = new AbortController();
+    this.liveTails.set(id, ac);
     const sleep = (ms: number) => new Promise<void>((res) => { const tm = setTimeout(res, ms); ac.signal.addEventListener('abort', () => { clearTimeout(tm); res(); }, { once: true }); });
     void (async () => {
       let delay = 2000;
@@ -951,22 +1014,16 @@ class Guard implements vscode.Disposable, ViewModel {
         const started = Date.now();
         const c = new RemoteClient(cfg, () => this.askCreds(cfg), (m) => this.log(m));
         try {
-          this.log(`Live sync: listening for teammate changes on ${cfg.host}`);
+          this.log(`Live sync: watching ${what} on ${cfg.host}`);
           let part = '';
           const r = await c.follow(cmd, (d) => {
             const lines = (part + d.toString('utf8')).split('\n');
             part = lines.pop() ?? '';
-            let kick = false;
-            for (const line of lines) {
-              if (!line.trim() || line.startsWith('==> ')) continue; // tail's file headers
-              let e: any;
-              try { e = JSON.parse(line); } catch { kick = true; continue; }
-              if (e && e.action === 'editing' && typeof e.rel === 'string') this.onEditing(cfg, e);
-              else kick = true;
-            }
-            if (kick) this.liveKick();
+            onLines(lines);
           }, ac.signal);
-          if (r === undefined) { this.log('Live sync: this server account has no shell; teammate changes are checked every 20 seconds instead.'); break; }
+          if (r === undefined) { this.log(`Live sync: this server account has no shell, so ${what} are picked up by the regular checks instead.`); break; }
+          const why = explain(r);
+          if (why) { this.log(`Live sync: ${why}`); break; }
         } catch (e: any) {
           if (ac.signal.aborted) break;
           this.log(`Live sync: connection to ${cfg.host} lost (${e.message}); reconnecting.`);
